@@ -1,0 +1,297 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from typing import Optional
+
+from ora_compare.domain.interfaces import IConfigRepository, IHistoryRepository
+from ora_compare.domain.models import (
+    CompareResult,
+    CompareStatus,
+    DbConnectionConfig,
+    LookupStatus,
+    SchemaProgress,
+    SchemaStatus,
+)
+from ora_compare.infrastructure.persistence.sqlite_db import SQLiteDatabase
+
+
+class SQLiteConfigRepository(IConfigRepository):
+    def __init__(self, db: SQLiteDatabase) -> None:
+        self._db = db
+
+    def list_environments(self) -> list[str]:
+        with self._db.connect() as conn:
+            rows = conn.execute("SELECT name FROM environments ORDER BY id ASC").fetchall()
+            return [row["name"] for row in rows]
+
+    def upsert_database(self, config: DbConnectionConfig) -> None:
+        with self._db.connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO environments (name) VALUES (?)",
+                (config.env_name.upper(),),
+            )
+            env_row = conn.execute(
+                "SELECT id FROM environments WHERE name = ?",
+                (config.env_name.upper(),),
+            ).fetchone()
+            env_id = env_row["id"]
+            conn.execute(
+                """
+                INSERT INTO databases (
+                    env_id, db_name, host, port, service_name, username, secret_ref, call_timeout
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(env_id, db_name) DO UPDATE SET
+                    host = excluded.host,
+                    port = excluded.port,
+                    service_name = excluded.service_name,
+                    username = excluded.username,
+                    secret_ref = excluded.secret_ref,
+                    call_timeout = excluded.call_timeout
+                """,
+                (
+                    env_id,
+                    config.db_name.upper(),
+                    config.host.strip(),
+                    int(config.port),
+                    config.service_name.strip(),
+                    config.username.strip(),
+                    config.secret_ref,
+                    int(config.call_timeout_ms),
+                ),
+            )
+
+    def delete_database(self, env_name: str, db_name: str) -> None:
+        with self._db.connect() as conn:
+            conn.execute(
+                """
+                DELETE FROM databases
+                WHERE db_name = ?
+                  AND env_id = (SELECT id FROM environments WHERE name = ?)
+                """,
+                (db_name.upper(), env_name.upper()),
+            )
+
+    def get_databases_by_env(self, env_name: str) -> list[DbConnectionConfig]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT e.name AS env_name, d.db_name, d.host, d.port,
+                       d.service_name, d.username, d.secret_ref, d.call_timeout
+                FROM databases d
+                JOIN environments e ON d.env_id = e.id
+                WHERE e.name = ?
+                ORDER BY d.db_name ASC
+                """,
+                (env_name.upper(),),
+            ).fetchall()
+            return [
+                DbConnectionConfig(
+                    env_name=r["env_name"],
+                    db_name=r["db_name"],
+                    host=r["host"],
+                    port=r["port"],
+                    service_name=r["service_name"],
+                    username=r["username"],
+                    secret_ref=r["secret_ref"],
+                    call_timeout_ms=r["call_timeout"],
+                )
+                for r in rows
+            ]
+
+    def get_database(self, env_name: str, db_name: str) -> Optional[DbConnectionConfig]:
+        for cfg in self.get_databases_by_env(env_name):
+            if cfg.db_name == db_name.upper():
+                return cfg
+        return None
+
+    def get_prefix_mappings(self) -> dict[str, list[str]]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT excel_suffix, target_suffix
+                FROM prefix_mappings
+                ORDER BY excel_suffix ASC, priority ASC, id ASC
+                """
+            ).fetchall()
+            mappings: dict[str, list[str]] = {}
+            for r in rows:
+                mappings.setdefault(r["excel_suffix"], []).append(r["target_suffix"])
+            return mappings
+
+    def save_prefix_mapping(self, excel_suffix: str, target_suffixes: list[str]) -> None:
+        clean_excel = excel_suffix.strip().upper()
+        with self._db.connect() as conn:
+            conn.execute("DELETE FROM prefix_mappings WHERE excel_suffix = ?", (clean_excel,))
+            for idx, target in enumerate(target_suffixes, start=1):
+                clean_target = target.strip().upper()
+                if clean_target:
+                    conn.execute(
+                        """
+                        INSERT INTO prefix_mappings (excel_suffix, target_suffix, priority)
+                        VALUES (?, ?, ?)
+                        """,
+                        (clean_excel, clean_target, idx),
+                    )
+
+    def delete_prefix_mapping(self, excel_suffix: str) -> None:
+        with self._db.connect() as conn:
+            conn.execute(
+                "DELETE FROM prefix_mappings WHERE excel_suffix = ?",
+                (excel_suffix.strip().upper(),),
+            )
+
+
+class SQLiteHistoryRepository(IHistoryRepository):
+    def __init__(self, db: SQLiteDatabase) -> None:
+        self._db = db
+
+    def create_session(
+        self,
+        session_id: str,
+        excel_path: str,
+        source_env: str,
+        source_db: str,
+        target_env: str,
+        target_db: str,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._db.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO compare_sessions (
+                    session_id, created_at, excel_path, source_env, source_db,
+                    target_env, target_db, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'RUNNING')
+                """,
+                (session_id, now, excel_path, source_env, source_db, target_env, target_db),
+            )
+
+    def upsert_schema_progress(self, progress: SchemaProgress) -> None:
+        with self._db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO schema_progress (
+                    session_id, schema_name, status, total_objects,
+                    processed_objects, error_message, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, schema_name) DO UPDATE SET
+                    status = excluded.status,
+                    total_objects = excluded.total_objects,
+                    processed_objects = excluded.processed_objects,
+                    error_message = excluded.error_message,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    progress.session_id,
+                    progress.schema_name,
+                    progress.status.value,
+                    progress.total_objects,
+                    progress.processed_objects,
+                    progress.error_message,
+                    progress.updated_at,
+                ),
+            )
+
+    def get_schema_progress(self, session_id: str) -> list[SchemaProgress]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT session_id, schema_name, status, total_objects,
+                       processed_objects, error_message, updated_at
+                FROM schema_progress
+                WHERE session_id = ?
+                ORDER BY schema_name ASC
+                """,
+                (session_id,),
+            ).fetchall()
+            return [
+                SchemaProgress(
+                    session_id=r["session_id"],
+                    schema_name=r["schema_name"],
+                    status=SchemaStatus(r["status"]),
+                    total_objects=r["total_objects"],
+                    processed_objects=r["processed_objects"],
+                    error_message=r["error_message"],
+                    updated_at=r["updated_at"],
+                )
+                for r in rows
+            ]
+
+    def save_compare_results(self, session_id: str, results: list[CompareResult]) -> None:
+        if not results:
+            return
+        with self._db.connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO compare_results (
+                    session_id, owner, excel_object_name, matched_target_name,
+                    object_type, source_env, source_db, target_env, target_db,
+                    source_status, target_status, compare_status,
+                    matched_candidates_json, remark, pic, error_message, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, owner, excel_object_name) DO UPDATE SET
+                    matched_target_name = excluded.matched_target_name,
+                    object_type = excluded.object_type,
+                    source_status = excluded.source_status,
+                    target_status = excluded.target_status,
+                    compare_status = excluded.compare_status,
+                    matched_candidates_json = excluded.matched_candidates_json,
+                    error_message = excluded.error_message,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    (
+                        session_id,
+                        r.owner,
+                        r.excel_object_name,
+                        r.matched_target_name,
+                        r.object_type,
+                        r.source_env,
+                        r.source_db,
+                        r.target_env,
+                        r.target_db,
+                        r.source_status.value,
+                        r.target_status.value,
+                        r.compare_status.value,
+                        json.dumps(r.matched_candidates),
+                        r.remark,
+                        r.pic,
+                        r.error_message,
+                        r.updated_at,
+                    )
+                    for r in results
+                ],
+            )
+
+    def get_compare_results(self, session_id: str) -> list[CompareResult]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM compare_results
+                WHERE session_id = ?
+                ORDER BY owner ASC, excel_object_name ASC
+                """,
+                (session_id,),
+            ).fetchall()
+            return [
+                CompareResult(
+                    owner=r["owner"],
+                    excel_object_name=r["excel_object_name"],
+                    matched_target_name=r["matched_target_name"],
+                    object_type=r["object_type"],
+                    source_env=r["source_env"],
+                    source_db=r["source_db"],
+                    target_env=r["target_env"],
+                    target_db=r["target_db"],
+                    source_status=LookupStatus(r["source_status"]),
+                    target_status=LookupStatus(r["target_status"]),
+                    compare_status=CompareStatus(r["compare_status"]),
+                    matched_candidates=json.loads(r["matched_candidates_json"] or "[]"),
+                    remark=r["remark"],
+                    pic=r["pic"],
+                    error_message=r["error_message"],
+                    updated_at=r["updated_at"],
+                )
+                for r in rows
+            ]
