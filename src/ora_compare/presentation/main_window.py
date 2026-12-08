@@ -7,6 +7,7 @@ from typing import Optional
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -41,6 +42,7 @@ from ora_compare.presentation.models.result_table_model import ResultTableModel
 from ora_compare.presentation.widgets.connection_dialog import ConnectionConfigDialog
 from ora_compare.presentation.widgets.diff_viewer_widget import SideBySideDiffViewer
 from ora_compare.presentation.widgets.prefix_dialog import PrefixMappingDialog
+from ora_compare.presentation.widgets.sheet_select_dialog import ExcelSheetSelectionDialog
 from ora_compare.presentation.workers.compare_worker import BatchCompareWorker
 
 
@@ -74,6 +76,8 @@ class MainWindow(QMainWindow):
         self._export_service = export_service
 
         self._excel_path: Optional[Path] = None
+        self._available_sheets: list[str] = []
+        self._active_sheets: list[str] = []
         self._excel_items: list[ExcelObjectInput] = []
         self._current_session_id: str = str(uuid.uuid4())
         self._worker: Optional[BatchCompareWorker] = None
@@ -89,6 +93,8 @@ class MainWindow(QMainWindow):
 
         top_bar = QHBoxLayout()
         self.btn_load_excel = QPushButton("Load Excel")
+        self.btn_select_sheets = QPushButton("Select Sheets")
+        self.btn_select_sheets.setEnabled(False)
         self.btn_conn_cfg = QPushButton("Database Connections")
         self.btn_prefix_cfg = QPushButton("Prefix Mapping")
         self.btn_export_single = QPushButton("Export Selected SQL")
@@ -97,6 +103,7 @@ class MainWindow(QMainWindow):
 
         for b in (
             self.btn_load_excel,
+            self.btn_select_sheets,
             self.btn_conn_cfg,
             self.btn_prefix_cfg,
             self.btn_export_single,
@@ -112,6 +119,9 @@ class MainWindow(QMainWindow):
         self.cmb_src_db = QComboBox()
         self.cmb_tgt_env = QComboBox()
         self.cmb_tgt_db = QComboBox()
+        self.cmb_sheet = QComboBox()
+        self.cmb_sheet.setMinimumWidth(190)
+        self.cmb_sheet.addItem("NO EXCEL LOADED")
         self.cmb_schema = QComboBox()
         self.cmb_schema.addItem("ALL SCHEMAS")
 
@@ -123,11 +133,14 @@ class MainWindow(QMainWindow):
         sel_bar.addWidget(QLabel("Source:"))
         sel_bar.addWidget(self.cmb_src_env)
         sel_bar.addWidget(self.cmb_src_db)
-        sel_bar.addSpacing(12)
+        sel_bar.addSpacing(10)
         sel_bar.addWidget(QLabel("Target:"))
         sel_bar.addWidget(self.cmb_tgt_env)
         sel_bar.addWidget(self.cmb_tgt_db)
-        sel_bar.addSpacing(12)
+        sel_bar.addSpacing(10)
+        sel_bar.addWidget(QLabel("Sheet:"))
+        sel_bar.addWidget(self.cmb_sheet)
+        sel_bar.addSpacing(10)
         sel_bar.addWidget(QLabel("Schema:"))
         sel_bar.addWidget(self.cmb_schema)
         sel_bar.addStretch()
@@ -162,7 +175,7 @@ class MainWindow(QMainWindow):
 
         filter_bar = QHBoxLayout()
         self.txt_search = QLineEdit()
-        self.txt_search.setPlaceholderText("Filter object or schema...")
+        self.txt_search.setPlaceholderText("Filter object, type, or schema...")
         self.cmb_status_filter = QComboBox()
         self.cmb_status_filter.addItems(["ALL", "DIFFERENT", "SAME", "NOT FOUND", "N/A", "ERROR"])
         self.cmb_candidate_select = QComboBox()
@@ -191,6 +204,8 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(vertical_splitter, 1)
 
         self.btn_load_excel.clicked.connect(self._on_load_excel)
+        self.btn_select_sheets.clicked.connect(self._on_choose_sheets_dialog)
+        self.cmb_sheet.currentIndexChanged.connect(self._on_sheet_combo_changed)
         self.btn_conn_cfg.clicked.connect(self._on_open_connections)
         self.btn_prefix_cfg.clicked.connect(self._on_open_prefixes)
         self.cmb_src_env.currentTextChanged.connect(lambda env: self._populate_db_combo(self.cmb_src_db, env))
@@ -228,26 +243,96 @@ class MainWindow(QMainWindow):
             return
         try:
             path = Path(file_str)
-            items = self._excel_reader.read_objects(path)
+            sheet_names = self._excel_reader.get_sheet_names(path)
+            if not sheet_names:
+                QMessageBox.warning(self, "Excel Error", "Workbook tidak memiliki sheet.")
+                return
+
+            chosen_sheets: list[str]
+            if len(sheet_names) > 1:
+                dlg = ExcelSheetSelectionDialog(sheet_names, self)
+                if dlg.exec() != QDialog.DialogCode.Accepted:
+                    return
+                chosen_sheets = dlg.selected_sheets()
+            else:
+                chosen_sheets = sheet_names
+
             self._excel_path = path
-            self._excel_items = items
+            self._available_sheets = sheet_names
+            self.btn_select_sheets.setEnabled(True)
 
-            schemas = sorted({i.owner for i in items})
-            self.cmb_schema.clear()
-            self.cmb_schema.addItem("ALL SCHEMAS")
-            self.cmb_schema.addItems(schemas)
+            self.cmb_sheet.blockSignals(True)
+            self.cmb_sheet.clear()
+            if len(chosen_sheets) > 1:
+                self.cmb_sheet.addItem(f"SELECTED ({', '.join(chosen_sheets)})", chosen_sheets)
+            for s in sheet_names:
+                self.cmb_sheet.addItem(s, [s])
+            if len(chosen_sheets) == 1:
+                idx = self.cmb_sheet.findText(chosen_sheets[0])
+                if idx >= 0:
+                    self.cmb_sheet.setCurrentIndex(idx)
+            self.cmb_sheet.blockSignals(False)
 
-            self.tbl_schemas.setRowCount(len(schemas))
-            for idx, sch in enumerate(schemas):
-                cnt = sum(1 for i in items if i.owner == sch)
-                self.tbl_schemas.setItem(idx, 0, QTableWidgetItem(sch))
-                self.tbl_schemas.setItem(idx, 1, QTableWidgetItem(str(cnt)))
-                self.tbl_schemas.setItem(idx, 2, QTableWidgetItem("NOT COMPARED"))
-
-            self._update_dashboard_summary([])
-            QMessageBox.information(self, "Excel Loaded", f"Berhasil memuat {len(items)} object dari {len(schemas)} schema.")
+            self._load_items_from_sheets(chosen_sheets, show_popup=True)
         except Exception as exc:
             QMessageBox.critical(self, "Excel Error", str(exc))
+
+    def _on_choose_sheets_dialog(self) -> None:
+        if not self._excel_path or not self._available_sheets:
+            return
+        dlg = ExcelSheetSelectionDialog(self._available_sheets, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            chosen = dlg.selected_sheets()
+            self.cmb_sheet.blockSignals(True)
+            self.cmb_sheet.clear()
+            if len(chosen) > 1:
+                self.cmb_sheet.addItem(f"SELECTED ({', '.join(chosen)})", chosen)
+            for s in self._available_sheets:
+                self.cmb_sheet.addItem(s, [s])
+            if len(chosen) == 1:
+                idx = self.cmb_sheet.findText(chosen[0])
+                if idx >= 0:
+                    self.cmb_sheet.setCurrentIndex(idx)
+            self.cmb_sheet.blockSignals(False)
+            self._load_items_from_sheets(chosen, show_popup=True)
+
+    def _on_sheet_combo_changed(self, index: int) -> None:
+        if index < 0 or not self._excel_path:
+            return
+        sheets_data = self.cmb_sheet.itemData(index)
+        if isinstance(sheets_data, list) and sheets_data:
+            try:
+                self._load_items_from_sheets(sheets_data, show_popup=False)
+            except Exception as exc:
+                QMessageBox.critical(self, "Excel Error", str(exc))
+
+    def _load_items_from_sheets(self, target_sheets: list[str], show_popup: bool = False) -> None:
+        if not self._excel_path:
+            return
+        items = self._excel_reader.read_objects(self._excel_path, selected_sheets=target_sheets)
+        self._active_sheets = target_sheets
+        self._excel_items = items
+
+        schemas = sorted({i.owner for i in items})
+        self.cmb_schema.clear()
+        self.cmb_schema.addItem("ALL SCHEMAS")
+        self.cmb_schema.addItems(schemas)
+
+        self.tbl_schemas.setRowCount(len(schemas))
+        for idx, sch in enumerate(schemas):
+            cnt = sum(1 for i in items if i.owner == sch)
+            self.tbl_schemas.setItem(idx, 0, QTableWidgetItem(sch))
+            self.tbl_schemas.setItem(idx, 1, QTableWidgetItem(str(cnt)))
+            self.tbl_schemas.setItem(idx, 2, QTableWidgetItem("NOT COMPARED"))
+
+        self.result_model.set_results([])
+        self._update_dashboard_summary([])
+        if show_popup:
+            QMessageBox.information(
+                self,
+                "Excel Loaded",
+                f"Berhasil memuat {len(items)} object dari sheet [{', '.join(target_sheets)}] ({len(schemas)} schema).",
+            )
 
     def _on_open_connections(self) -> None:
         dlg = ConnectionConfigDialog(self._config_repo, self._secret_store, self._conn_manager, self)
@@ -385,8 +470,16 @@ class MainWindow(QMainWindow):
 
     def _update_dashboard_summary(self, results: list[CompareResult]) -> None:
         total = len(results) if results else len(self._excel_items)
-        proc = sum(1 for r in results if r.object_type == "PROCEDURE")
-        typ = sum(1 for r in results if r.object_type == "TYPE")
+        proc = (
+            sum(1 for r in results if r.object_type == "PROCEDURE")
+            if results
+            else sum(1 for i in self._excel_items if i.object_type and i.object_type.value == "PROCEDURE")
+        )
+        typ = (
+            sum(1 for r in results if r.object_type == "TYPE")
+            if results
+            else sum(1 for i in self._excel_items if i.object_type and i.object_type.value == "TYPE")
+        )
         found = sum(1 for r in results if r.target_status == LookupStatus.FOUND)
         not_found = sum(1 for r in results if r.target_status == LookupStatus.NOT_FOUND)
         same = sum(1 for r in results if r.compare_status == CompareStatus.SAME)

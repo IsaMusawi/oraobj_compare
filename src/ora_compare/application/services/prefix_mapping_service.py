@@ -4,10 +4,12 @@ from __future__ import annotations
 class PrefixMappingService:
     """
     Expands Excel object names into target DB candidate names using trailing suffix rules.
+    Supports comma-separated multi-prefix keys and comma-separated target DB suffixes.
+
     Example:
-        object_name = 'USP_CEK_DATA_REU'
-        mapping = {'REU': ['REU', 'REU_POTGA', 'REU_POTPEN']}
-        -> ['USP_CEK_DATA_REU', 'USP_CEK_DATA_REU_POTGA', 'USP_CEK_DATA_REU_POTPEN']
+        object_name = 'USP_CEK_DATA_REU_OLD'
+        mapping = {'REU, REU_OLD': ['REU', 'REU_POTGA', 'REU_POTPEN']}
+        -> ['USP_CEK_DATA_REU', 'USP_CEK_DATA_REU_POTGA', 'USP_CEK_DATA_REU_POTPEN', 'USP_CEK_DATA_REU_OLD']
     """
 
     def __init__(self, mappings: dict[str, list[str]] | None = None) -> None:
@@ -17,10 +19,21 @@ class PrefixMappingService:
 
     def set_mappings(self, mappings: dict[str, list[str]]) -> None:
         normalized: dict[str, list[str]] = {}
-        for excel_suffix, db_suffixes in mappings.items():
-            clean_key = excel_suffix.strip().upper()
-            if clean_key:
-                normalized[clean_key] = [s.strip().upper() for s in db_suffixes if s.strip()]
+        for raw_excel_keys, raw_db_suffixes in mappings.items():
+            target_tokens: list[str] = []
+            for item in raw_db_suffixes:
+                for part in str(item).split(","):
+                    clean_tgt = part.strip().upper()
+                    if clean_tgt and clean_tgt not in target_tokens:
+                        target_tokens.append(clean_tgt)
+
+            for key_part in str(raw_excel_keys).split(","):
+                clean_key = key_part.strip().upper()
+                if clean_key:
+                    bucket = normalized.setdefault(clean_key, [])
+                    for tgt in target_tokens:
+                        if tgt not in bucket:
+                            bucket.append(tgt)
         self._mappings = normalized
 
     def generate_candidates(self, excel_object_name: str) -> list[str]:
@@ -44,6 +57,6 @@ class PrefixMappingService:
         if not candidates:
             candidates.append(clean_name)
         elif clean_name not in candidates:
-            candidates.insert(0, clean_name)
+            candidates.append(clean_name)
 
         return candidates

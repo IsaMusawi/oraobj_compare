@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -10,6 +11,7 @@ from ora_compare.domain.models import (
     CompareStatus,
     DbConnectionConfig,
     LookupStatus,
+    PrefixMappingRule,
     SchemaProgress,
     SchemaStatus,
 )
@@ -105,41 +107,135 @@ class SQLiteConfigRepository(IConfigRepository):
                 return cfg
         return None
 
-    def get_prefix_mappings(self) -> dict[str, list[str]]:
+    @staticmethod
+    def _clean_tokens(values: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in values:
+            for part in str(raw).split(","):
+                tok = part.strip().upper()
+                if tok and tok not in out:
+                    out.append(tok)
+        return out
+
+    def get_prefix_rules(self) -> list[PrefixMappingRule]:
         with self._db.connect() as conn:
             rows = conn.execute(
+                """
+                SELECT rule_id, excel_suffixes_csv, target_suffixes_csv
+                FROM prefix_rule_groups
+                ORDER BY created_at ASC, rowid ASC
+                """
+            ).fetchall()
+
+            if rows:
+                return [
+                    PrefixMappingRule(
+                        rule_id=r["rule_id"],
+                        excel_suffixes=self._clean_tokens([r["excel_suffixes_csv"]]),
+                        target_suffixes=self._clean_tokens([r["target_suffixes_csv"]]),
+                    )
+                    for r in rows
+                ]
+
+            legacy_rows = conn.execute(
                 """
                 SELECT excel_suffix, target_suffix
                 FROM prefix_mappings
                 ORDER BY excel_suffix ASC, priority ASC, id ASC
                 """
             ).fetchall()
-            mappings: dict[str, list[str]] = {}
-            for r in rows:
-                mappings.setdefault(r["excel_suffix"], []).append(r["target_suffix"])
-            return mappings
+            grouped: dict[str, list[str]] = {}
+            for lr in legacy_rows:
+                grouped.setdefault(lr["excel_suffix"], []).append(lr["target_suffix"])
+            return [
+                PrefixMappingRule(
+                    rule_id=f"legacy:{k}",
+                    excel_suffixes=[k],
+                    target_suffixes=v,
+                )
+                for k, v in grouped.items()
+            ]
 
-    def save_prefix_mapping(self, excel_suffix: str, target_suffixes: list[str]) -> None:
-        clean_excel = excel_suffix.strip().upper()
-        with self._db.connect() as conn:
-            conn.execute("DELETE FROM prefix_mappings WHERE excel_suffix = ?", (clean_excel,))
-            for idx, target in enumerate(target_suffixes, start=1):
-                clean_target = target.strip().upper()
-                if clean_target:
-                    conn.execute(
-                        """
-                        INSERT INTO prefix_mappings (excel_suffix, target_suffix, priority)
-                        VALUES (?, ?, ?)
-                        """,
-                        (clean_excel, clean_target, idx),
-                    )
+    def get_prefix_mappings(self) -> dict[str, list[str]]:
+        mappings: dict[str, list[str]] = {}
+        for rule in self.get_prefix_rules():
+            for ex_suf in rule.excel_suffixes:
+                existing = mappings.setdefault(ex_suf, [])
+                for tgt_suf in rule.target_suffixes:
+                    if tgt_suf not in existing:
+                        existing.append(tgt_suf)
+        return mappings
 
-    def delete_prefix_mapping(self, excel_suffix: str) -> None:
+    def _rebuild_legacy_prefix_table(self, conn) -> None:
+        conn.execute("DELETE FROM prefix_mappings")
+        rules = conn.execute(
+            "SELECT excel_suffixes_csv, target_suffixes_csv FROM prefix_rule_groups ORDER BY created_at ASC"
+        ).fetchall()
+        merged: dict[str, list[str]] = {}
+        for r in rules:
+            ex_list = self._clean_tokens([r["excel_suffixes_csv"]])
+            tgt_list = self._clean_tokens([r["target_suffixes_csv"]])
+            for ex in ex_list:
+                bucket = merged.setdefault(ex, [])
+                for t in tgt_list:
+                    if t not in bucket:
+                        bucket.append(t)
+        for ex, tgts in merged.items():
+            for idx, tgt in enumerate(tgts, start=1):
+                conn.execute(
+                    "INSERT INTO prefix_mappings (excel_suffix, target_suffix, priority) VALUES (?, ?, ?)",
+                    (ex, tgt, idx),
+                )
+
+    def save_prefix_rule(
+        self,
+        excel_suffixes: list[str],
+        target_suffixes: list[str],
+        rule_id: Optional[str] = None,
+    ) -> str:
+        clean_excel = self._clean_tokens(excel_suffixes)
+        clean_targets = self._clean_tokens(target_suffixes)
+        if not clean_excel or not clean_targets:
+            return ""
+
+        rid = rule_id or str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
         with self._db.connect() as conn:
             conn.execute(
-                "DELETE FROM prefix_mappings WHERE excel_suffix = ?",
-                (excel_suffix.strip().upper(),),
+                """
+                INSERT INTO prefix_rule_groups (
+                    rule_id, excel_suffixes_csv, target_suffixes_csv, created_at
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(rule_id) DO UPDATE SET
+                    excel_suffixes_csv = excluded.excel_suffixes_csv,
+                    target_suffixes_csv = excluded.target_suffixes_csv
+                """,
+                (rid, ", ".join(clean_excel), ", ".join(clean_targets), now),
             )
+            self._rebuild_legacy_prefix_table(conn)
+        return rid
+
+    def save_prefix_mapping(self, excel_suffix: str, target_suffixes: list[str]) -> None:
+        clean_excel = self._clean_tokens([excel_suffix])
+        if not clean_excel:
+            return
+        existing_id = None
+        for r in self.get_prefix_rules():
+            if r.excel_suffixes == clean_excel:
+                existing_id = r.rule_id
+                break
+        self.save_prefix_rule(clean_excel, target_suffixes, rule_id=existing_id)
+
+    def delete_prefix_rule(self, rule_id: str) -> None:
+        with self._db.connect() as conn:
+            conn.execute("DELETE FROM prefix_rule_groups WHERE rule_id = ?", (rule_id,))
+            self._rebuild_legacy_prefix_table(conn)
+
+    def delete_prefix_mapping(self, excel_suffix: str) -> None:
+        clean_excel = self._clean_tokens([excel_suffix])
+        for r in self.get_prefix_rules():
+            if r.excel_suffixes == clean_excel or excel_suffix.strip().upper() in r.excel_suffixes:
+                self.delete_prefix_rule(r.rule_id)
 
 
 class SQLiteHistoryRepository(IHistoryRepository):
@@ -230,9 +326,8 @@ class SQLiteHistoryRepository(IHistoryRepository):
                     source_status, target_status, compare_status,
                     matched_candidates_json, remark, pic, error_message, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(session_id, owner, excel_object_name) DO UPDATE SET
+                ON CONFLICT(session_id, owner, excel_object_name, object_type) DO UPDATE SET
                     matched_target_name = excluded.matched_target_name,
-                    object_type = excluded.object_type,
                     source_status = excluded.source_status,
                     target_status = excluded.target_status,
                     compare_status = excluded.compare_status,

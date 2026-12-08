@@ -50,6 +50,7 @@ class ResultTableModel(QAbstractTableModel):
             if self._search_text and (
                 self._search_text not in r.excel_object_name.upper()
                 and self._search_text not in r.owner.upper()
+                and self._search_text not in r.object_type.upper()
             ):
                 continue
             out.append(r)

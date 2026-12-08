@@ -174,7 +174,6 @@ class CompareEngineService:
         )
 
     def copy_left_to_right(self, doc: DiffDocument, row_index: int) -> str:
-        """Copies a diff hunk starting at row_index from left (Source) into right (Target)."""
         updated_rows = list(doc.rows)
         start, end = self._find_hunk_bounds(updated_rows, row_index)
         for idx in range(start, end):
@@ -190,7 +189,6 @@ class CompareEngineService:
         return "\n".join(new_right_lines)
 
     def copy_right_to_left(self, doc: DiffDocument, row_index: int) -> str:
-        """Copies a diff hunk starting at row_index from right (Target) into left (Source)."""
         updated_rows = list(doc.rows)
         start, end = self._find_hunk_bounds(updated_rows, row_index)
         for idx in range(start, end):

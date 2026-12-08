@@ -52,10 +52,18 @@ class DbConnectionConfig:
 
 
 @dataclass(slots=True)
+class PrefixMappingRule:
+    rule_id: str
+    excel_suffixes: list[str]
+    target_suffixes: list[str]
+
+
+@dataclass(slots=True)
 class ExcelObjectInput:
     owner: str
     object_name: str
     object_type: Optional[ObjectType] = None
+    source_sheet: str = ""
     remark: str = ""
     pic: str = ""
 

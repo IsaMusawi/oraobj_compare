@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 class SQLiteDatabase:
-    """Manages SQLite schema initialization and thread-safe connections."""
+    """Manages SQLite schema initialization, migration, and thread-safe connections."""
 
     DEFAULT_ENVS = ("DEV", "QA", "UAT", "PRODLIKE")
 
@@ -41,6 +41,13 @@ class SQLiteDatabase:
             call_timeout INTEGER NOT NULL DEFAULT 30000,
             UNIQUE(env_id, db_name),
             FOREIGN KEY (env_id) REFERENCES environments(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS prefix_rule_groups (
+            rule_id TEXT PRIMARY KEY,
+            excel_suffixes_csv TEXT NOT NULL,
+            target_suffixes_csv TEXT NOT NULL,
+            created_at TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS prefix_mappings (
@@ -94,7 +101,7 @@ class SQLiteDatabase:
             pic TEXT DEFAULT '',
             error_message TEXT DEFAULT '',
             updated_at TEXT NOT NULL,
-            UNIQUE(session_id, owner, excel_object_name),
+            UNIQUE(session_id, owner, excel_object_name, object_type),
             FOREIGN KEY (session_id) REFERENCES compare_sessions(session_id) ON DELETE CASCADE
         );
 

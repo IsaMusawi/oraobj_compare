@@ -7,6 +7,7 @@ from ora_compare.domain.models import (
     CompareResult,
     DbConnectionConfig,
     OracleObjectMetadata,
+    PrefixMappingRule,
     SchemaProgress,
 )
 
@@ -51,7 +52,24 @@ class IConfigRepository(ABC):
         ...
 
     @abstractmethod
+    def get_prefix_rules(self) -> list[PrefixMappingRule]:
+        ...
+
+    @abstractmethod
+    def save_prefix_rule(
+        self,
+        excel_suffixes: list[str],
+        target_suffixes: list[str],
+        rule_id: Optional[str] = None,
+    ) -> str:
+        ...
+
+    @abstractmethod
     def save_prefix_mapping(self, excel_suffix: str, target_suffixes: list[str]) -> None:
+        ...
+
+    @abstractmethod
+    def delete_prefix_rule(self, rule_id: str) -> None:
         ...
 
     @abstractmethod
