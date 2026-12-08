@@ -2,11 +2,12 @@
 
 /tests
 
-__init__.py
-
 *.log
 
 __pycache__
 
-
 *.db*
+
+/export
+
+/data

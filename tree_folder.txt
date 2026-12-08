@@ -1,0 +1,99 @@
+Folder PATH listing for volume SYSTEM
+Volume serial number is D044-3B30
+C:.
+|   ora_compare.spec
+|   pyproject.toml
+|   README.md
+|   requirements.txt
+|   sample_objects.xlsx
+|   tree.txt
+|   
++---data
+|       .gitkeep
+|       
++---export
+|       .gitkeep
+|       
++---logs
+|       .gitkeep
+|       
++---src
+|   \---ora_compare
+|       |   main.py
+|       |   __init__.py
+|       |   
+|       +---application
+|       |   |   __init__.py
+|       |   |   
+|       |   +---services
+|       |   |       compare_engine_service.py
+|       |   |       prefix_mapping_service.py
+|       |   |       source_extractor_service.py
+|       |   |       sql_export_service.py
+|       |   |       __init__.py
+|       |   |       
+|       |   \---use_cases
+|       |           run_batch_compare.py
+|       |           __init__.py
+|       |           
+|       +---domain
+|       |       exceptions.py
+|       |       interfaces.py
+|       |       models.py
+|       |       __init__.py
+|       |       
+|       +---infrastructure
+|       |   |   logging_service.py
+|       |   |   __init__.py
+|       |   |   
+|       |   +---excel
+|       |   |       excel_reader.py
+|       |   |       __init__.py
+|       |   |       
+|       |   +---oracle
+|       |   |       connection_manager.py
+|       |   |       oracle_repository.py
+|       |   |       __init__.py
+|       |   |       
+|       |   +---persistence
+|       |   |       sqlite_db.py
+|       |   |       sqlite_repositories.py
+|       |   |       __init__.py
+|       |   |       
+|       |   \---security
+|       |           credential_vault.py
+|       |           __init__.py
+|       |           
+|       \---presentation
+|           |   main_window.py
+|           |   __init__.py
+|           |   
+|           +---models
+|           |       result_table_model.py
+|           |       __init__.py
+|           |       
+|           +---widgets
+|           |       connection_dialog.py
+|           |       diff_viewer_widget.py
+|           |       prefix_dialog.py
+|           |       sheet_select_dialog.py
+|           |       sql_highlighter.py
+|           |       __init__.py
+|           |       
+|           \---workers
+|                   compare_worker.py
+|                   __init__.py
+|                   
+\---tests
+    |   __init__.py
+    |   
+    +---integration
+    |       test_batch_pipeline.py
+    |       __init__.py
+    |       
+    \---unit
+            test_compare_engine.py
+            test_excel_reader.py
+            test_prefix_mapping.py
+            test_sql_export.py
+            __init__.py

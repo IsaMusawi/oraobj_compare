@@ -82,6 +82,8 @@ class MainWindow(QMainWindow):
         self._current_session_id: str = str(uuid.uuid4())
         self._worker: Optional[BatchCompareWorker] = None
         self._selected_result: Optional[CompareResult] = None
+        self._current_left_sql: str = ""
+        self._current_right_sql: str = ""
 
         self._setup_ui()
         self._reload_env_combos()
@@ -216,6 +218,7 @@ class MainWindow(QMainWindow):
         self.cmb_status_filter.currentTextChanged.connect(self._apply_grid_filter)
         self.tbl_results.selectionModel().selectionChanged.connect(self._on_result_selected)
         self.cmb_candidate_select.currentTextChanged.connect(self._on_candidate_changed)
+        self.diff_viewer.content_merged.connect(self._on_diff_content_merged)
         self.btn_export_single.clicked.connect(self._on_export_single)
         self.btn_export_batch.clicked.connect(self._on_export_batch)
         self.btn_export_diff.clicked.connect(self._on_export_compare_report)
@@ -449,6 +452,10 @@ class MainWindow(QMainWindow):
         if self._selected_result and target_name and target_name != "N/A":
             self._load_diff_for_result(self._selected_result, target_name)
 
+    def _on_diff_content_merged(self, new_left_sql: str, new_right_sql: str) -> None:
+        self._current_left_sql = new_left_sql
+        self._current_right_sql = new_right_sql
+
     def _load_diff_for_result(self, res: CompareResult, target_name: str) -> None:
         src_sql = ""
         tgt_sql = ""
@@ -460,6 +467,9 @@ class MainWindow(QMainWindow):
             tgt_sql = self._extractor_service.get_source(
                 res.target_env, res.target_db, res.owner, target_name, res.object_type
             )
+
+        self._current_left_sql = src_sql
+        self._current_right_sql = tgt_sql
 
         self.diff_viewer.load_diff(
             f"SOURCE: {res.source_env}.{res.source_db} ({res.owner}.{res.excel_object_name})",
@@ -505,16 +515,19 @@ class MainWindow(QMainWindow):
             return
         res = self._selected_result
         out_dir = Path(folder)
-        if res.source_status == LookupStatus.FOUND:
-            src_sql = self._extractor_service.get_source(
-                res.source_env, res.source_db, res.owner, res.excel_object_name, res.object_type
+        if self._current_left_sql:
+            self._export_service.export_single_source(
+                out_dir, res.excel_object_name, res.source_env, self._current_left_sql
             )
-            self._export_service.export_single_source(out_dir, res.excel_object_name, res.source_env, src_sql)
-        if res.target_status == LookupStatus.FOUND and res.matched_target_name:
-            tgt_sql = self._extractor_service.get_source(
-                res.target_env, res.target_db, res.owner, res.matched_target_name, res.object_type
+        target_name = (
+            self.cmb_candidate_select.currentText()
+            if self.cmb_candidate_select.currentText() not in ("", "N/A")
+            else (res.matched_target_name or res.excel_object_name)
+        )
+        if self._current_right_sql and target_name:
+            self._export_service.export_single_source(
+                out_dir, target_name, res.target_env, self._current_right_sql
             )
-            self._export_service.export_single_source(out_dir, res.matched_target_name, res.target_env, tgt_sql)
         QMessageBox.information(self, "Export Complete", f"Source SQL diekspor ke {out_dir}")
 
     def _on_export_batch(self) -> None:
@@ -554,25 +567,15 @@ class MainWindow(QMainWindow):
         )
         if not file_str:
             return
-        src_sql = (
-            self._extractor_service.get_source(
-                res.source_env, res.source_db, res.owner, res.excel_object_name, res.object_type
-            )
-            if res.source_status == LookupStatus.FOUND
-            else ""
-        )
-        tgt_sql = (
-            self._extractor_service.get_source(
-                res.target_env, res.target_db, res.owner, res.matched_target_name, res.object_type
-            )
-            if res.target_status == LookupStatus.FOUND and res.matched_target_name
-            else ""
-        )
         out_path = Path(file_str)
         if "Unified Diff" in selected_filter or out_path.suffix.lower() == ".diff":
-            self._export_service.export_unified_diff(out_path, res, src_sql, tgt_sql)
+            self._export_service.export_unified_diff(
+                out_path, res, self._current_left_sql, self._current_right_sql
+            )
         else:
-            self._export_service.export_compare_sql(out_path, res, src_sql, tgt_sql)
+            self._export_service.export_compare_sql(
+                out_path, res, self._current_left_sql, self._current_right_sql
+            )
         QMessageBox.information(self, "Export Complete", f"Laporan compare tersimpan di {out_path}")
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
