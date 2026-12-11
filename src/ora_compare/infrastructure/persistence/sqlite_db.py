@@ -7,7 +7,7 @@ from pathlib import Path
 class SQLiteDatabase:
     """Manages SQLite schema initialization, migration, and thread-safe connections."""
 
-    DEFAULT_ENVS = ("DEV", "QA", "UAT", "PRODLIKE")
+    DEFAULT_ENVS = ("DEV", "QA", "UAT", "PRODLIKE", "PROD")
 
     def __init__(self, db_path: Path = Path("data/ora_compare.db")) -> None:
         self._db_path = db_path

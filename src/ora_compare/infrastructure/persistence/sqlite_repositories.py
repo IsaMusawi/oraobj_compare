@@ -21,6 +21,35 @@ from ora_compare.infrastructure.persistence.sqlite_db import SQLiteDatabase
 class SQLiteConfigRepository(IConfigRepository):
     def __init__(self, db: SQLiteDatabase) -> None:
         self._db = db
+        self._indexes_ensured = False
+        self._ensure_indexes()
+
+    def _ensure_indexes(self) -> None:
+        if self._indexes_ensured:
+            return
+        with self._db.connect() as conn:
+            db_tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='databases'"
+            ).fetchone()
+            if not db_tbl:
+                return
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_databases_env_db_upsert
+                ON databases (env_id, db_name)
+                """
+            )
+            rule_tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='prefix_rule_groups'"
+            ).fetchone()
+            if rule_tbl:
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_prefix_rule_groups_upsert
+                    ON prefix_rule_groups (rule_id)
+                    """
+                )
+        self._indexes_ensured = True
 
     def list_environments(self) -> list[str]:
         with self._db.connect() as conn:
@@ -28,6 +57,7 @@ class SQLiteConfigRepository(IConfigRepository):
             return [row["name"] for row in rows]
 
     def upsert_database(self, config: DbConnectionConfig) -> None:
+        self._ensure_indexes()
         with self._db.connect() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO environments (name) VALUES (?)",
@@ -193,6 +223,7 @@ class SQLiteConfigRepository(IConfigRepository):
         target_suffixes: list[str],
         rule_id: Optional[str] = None,
     ) -> str:
+        self._ensure_indexes()
         clean_excel = self._clean_tokens(excel_suffixes)
         clean_targets = self._clean_tokens(target_suffixes)
         if not clean_excel or not clean_targets:
@@ -241,6 +272,58 @@ class SQLiteConfigRepository(IConfigRepository):
 class SQLiteHistoryRepository(IHistoryRepository):
     def __init__(self, db: SQLiteDatabase) -> None:
         self._db = db
+        self._indexes_ensured = False
+        self._ensure_indexes()
+
+    def _ensure_indexes(self) -> None:
+        if self._indexes_ensured:
+            return
+        with self._db.connect() as conn:
+            res_tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='compare_results'"
+            ).fetchone()
+            if not res_tbl:
+                return
+
+            # Bersihkan duplikat lama jika ada sebelum membuat UNIQUE INDEX
+            conn.execute(
+                """
+                DELETE FROM compare_results
+                WHERE rowid NOT IN (
+                    SELECT MAX(rowid)
+                    FROM compare_results
+                    GROUP BY session_id, owner, excel_object_name, object_type
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_compare_results_upsert
+                ON compare_results (session_id, owner, excel_object_name, object_type)
+                """
+            )
+
+            prog_tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_progress'"
+            ).fetchone()
+            if prog_tbl:
+                conn.execute(
+                    """
+                    DELETE FROM schema_progress
+                    WHERE rowid NOT IN (
+                        SELECT MAX(rowid)
+                        FROM schema_progress
+                        GROUP BY session_id, schema_name
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_schema_progress_upsert
+                    ON schema_progress (session_id, schema_name)
+                    """
+                )
+        self._indexes_ensured = True
 
     def create_session(
         self,
@@ -251,6 +334,7 @@ class SQLiteHistoryRepository(IHistoryRepository):
         target_env: str,
         target_db: str,
     ) -> None:
+        self._ensure_indexes()
         now = datetime.now(timezone.utc).isoformat()
         with self._db.connect() as conn:
             conn.execute(
@@ -264,6 +348,7 @@ class SQLiteHistoryRepository(IHistoryRepository):
             )
 
     def upsert_schema_progress(self, progress: SchemaProgress) -> None:
+        self._ensure_indexes()
         with self._db.connect() as conn:
             conn.execute(
                 """
@@ -317,6 +402,7 @@ class SQLiteHistoryRepository(IHistoryRepository):
     def save_compare_results(self, session_id: str, results: list[CompareResult]) -> None:
         if not results:
             return
+        self._ensure_indexes()
         with self._db.connect() as conn:
             conn.executemany(
                 """

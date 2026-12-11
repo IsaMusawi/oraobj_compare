@@ -6,8 +6,10 @@
 
 __pycache__
 
-*.db*
+*.db
 
 /export
 
 /data
+
+*.pyd

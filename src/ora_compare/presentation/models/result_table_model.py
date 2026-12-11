@@ -109,3 +109,9 @@ class ResultTableModel(QAbstractTableModel):
             return colors.get(row.compare_status)
 
         return None
+
+    def all_results(self) -> list[CompareResult]:
+        return self._all_rows
+
+    def filtered_results(self) -> list[CompareResult]:
+        return list(self._filtered_rows)
