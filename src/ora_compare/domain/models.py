@@ -7,8 +7,23 @@ from typing import Optional
 
 
 class ObjectType(str, Enum):
-    PROCEDURE = "PROCEDURE"
+    TABLE = "TABLE"
     TYPE = "TYPE"
+    FUNCTION = "FUNCTION"
+    PROCEDURE = "PROCEDURE"
+
+
+OBJECT_TYPE_EXPORT_ORDER: dict[str, int] = {
+    "TABLE": 1,
+    "TYPE": 2,
+    "TYPE BODY": 3,
+    "FUNCTION": 4,
+    "PROCEDURE": 5,
+    "PACKAGE": 6,
+    "PACKAGE BODY": 7,
+    "VIEW": 8,
+    "TRIGGER": 9,
+}
 
 
 class LookupStatus(str, Enum):

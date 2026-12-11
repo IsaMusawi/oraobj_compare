@@ -16,12 +16,12 @@ logger = logging.getLogger(__name__)
 
 class ExcelReaderService:
     """
-    Reads Oracle object definitions from Excel supporting PROCEDURE and TYPE sheets
-    (case-insensitive: PROCEDURE/Procedure/procedure, TYPE/Type/type) as well as user-selected sheets.
+    Reads Oracle object definitions from Excel supporting PROCEDURE, TYPE, FUNCTION, and TABLE sheets
+    (case-insensitive) as well as user-selected sheets.
     """
 
     REQUIRED_COLUMNS = {"OWNER", "OBJECT NAME"}
-    SUPPORTED_SHEET_NAMES = {"procedure", "type"}
+    SUPPORTED_SHEET_NAMES = {"procedure", "type", "function", "table"}
 
     @classmethod
     def is_default_supported_sheet(cls, sheet_name: str) -> bool:
@@ -30,9 +30,13 @@ class ExcelReaderService:
     @staticmethod
     def infer_object_type_from_sheet(sheet_name: str) -> Optional[ObjectType]:
         lowered = sheet_name.strip().lower()
-        if lowered == "procedure" or "procedure" in lowered:
+        if "procedure" in lowered:
             return ObjectType.PROCEDURE
-        if lowered == "type" or "type" in lowered:
+        if "function" in lowered:
+            return ObjectType.FUNCTION
+        if "table" in lowered:
+            return ObjectType.TABLE
+        if "type" in lowered:
             return ObjectType.TYPE
         return None
 
@@ -70,7 +74,7 @@ class ExcelReaderService:
 
         if not target_sheets:
             raise ExcelValidationError(
-                "Sheet 'PROCEDURE' atau 'TYPE' tidak ditemukan pada file Excel."
+                "Sheet 'PROCEDURE', 'TYPE', 'FUNCTION', atau 'TABLE' tidak ditemukan pada file Excel."
             )
 
         seen_keys: set[tuple[str, str, Optional[ObjectType]]] = set()
@@ -101,9 +105,9 @@ class ExcelReaderService:
                 raw_type = str(row.get("OBJECT TYPE", "")).strip().upper()
                 parsed_type: Optional[ObjectType] = inferred_type
                 if raw_type:
-                    if raw_type in {"PROCEDURE", "TYPE"}:
+                    try:
                         parsed_type = ObjectType(raw_type)
-                    else:
+                    except ValueError:
                         logger.debug(
                             "Skipping unsupported object type '%s' for %s.%s in sheet '%s'",
                             raw_type,

@@ -15,6 +15,16 @@ from ora_compare.infrastructure.oracle.connection_manager import OracleConnectio
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
+PLSQL_SOURCE_TYPES = {
+    "PROCEDURE",
+    "FUNCTION",
+    "TYPE",
+    "TYPE BODY",
+    "PACKAGE",
+    "PACKAGE BODY",
+    "TRIGGER",
+}
+
 
 def _chunked(iterable: Iterable[T], size: int) -> Iterable[list[T]]:
     it = iter(iterable)
@@ -25,7 +35,8 @@ def _chunked(iterable: Iterable[T], size: int) -> Iterable[list[T]]:
 class OracleRepository(IOracleRepository):
     """
     Oracle Data Dictionary repository with automatic DBA_SOURCE / ALL_SOURCE fallback,
-    900-item IN-clause batching, and high arraysize streaming.
+    DBMS_METADATA.GET_DDL support for TABLE objects, 900-item IN-clause batching,
+    and high arraysize streaming.
     """
 
     BATCH_SIZE = 900
@@ -33,6 +44,7 @@ class OracleRepository(IOracleRepository):
     def __init__(self, conn_manager: OracleConnectionManager) -> None:
         self._conn_manager = conn_manager
         self._dba_privilege_cache: dict[tuple[str, str], bool] = {}
+        self._metadata_transform_conn_ids: set[int] = set()
 
     def _has_dba_view_access(self, conn: oracledb.Connection, env_name: str, db_name: str) -> bool:
         key = (env_name.upper(), db_name.upper())
@@ -51,6 +63,75 @@ class OracleRepository(IOracleRepository):
 
         return self._dba_privilege_cache[key]
 
+    def _ensure_metadata_transforms(self, conn: oracledb.Connection) -> None:
+        """
+        Konfigurasi session transform DBMS_METADATA agar DDL TABLE bersih
+        (tanpa STORAGE, TABLESPACE, dan SEGMENT_ATTRIBUTES yang berbeda antar environment).
+        """
+        conn_id = id(conn)
+        if conn_id in self._metadata_transform_conn_ids:
+            return
+
+        transform_plsql = """
+        BEGIN
+            DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'STORAGE', FALSE);
+            DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'TABLESPACE', FALSE);
+            DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SEGMENT_ATTRIBUTES', FALSE);
+            DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SQLTERMINATOR', TRUE);
+            DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'PRETTY', TRUE);
+        END;
+        """
+        try:
+            with conn.cursor() as cur:
+                cur.execute(transform_plsql)
+            self._metadata_transform_conn_ids.add(conn_id)
+        except oracledb.DatabaseError as exc:
+            logger.warning("Tidak dapat mengatur DBMS_METADATA session transform: %s", exc)
+
+    def _get_metadata_ddl(
+        self,
+        conn: oracledb.Connection,
+        env_name: str,
+        db_name: str,
+        owner: str,
+        object_name: str,
+        object_type: str,
+    ) -> str:
+        self._ensure_metadata_transforms(conn)
+        sql = """
+            SELECT DBMS_METADATA.GET_DDL(:obj_type, :obj_name, :owner)
+            FROM DUAL
+        """
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql,
+                    {
+                        "obj_type": object_type,
+                        "obj_name": object_name,
+                        "owner": owner,
+                    },
+                )
+                row = cur.fetchone()
+                if not row or row[0] is None:
+                    return ""
+                lob = row[0]
+                ddl = lob.read() if hasattr(lob, "read") else str(lob)
+                return ddl.strip()
+        except oracledb.DatabaseError as exc:
+            err_obj = exc.args[0]
+            err_code = getattr(err_obj, "code", 0)
+            # ORA-31603: object not found in schema -> kembalikan string kosong agar status menjadi NOT FOUND
+            if err_code == 31603:
+                return ""
+            if err_code == 1013:
+                raise DatabaseQueryTimeoutError(
+                    f"Query timeout saat mengambil DDL {owner}.{object_name} di {env_name}.{db_name}."
+                ) from exc
+            raise DatabaseConnectionError(
+                f"Gagal mengambil DDL {object_type} {owner}.{object_name} dari {env_name}.{db_name}: {exc}"
+            ) from exc
+
     @log_timing("Oracle.find_objects_batch")
     def find_objects_batch(
         self,
@@ -64,6 +145,7 @@ class OracleRepository(IOracleRepository):
 
         unique_names = sorted({n.strip().upper() for n in candidate_names if n.strip()})
         found_map: dict[str, list[OracleObjectMetadata]] = {}
+        supported_types_sql = ", ".join(f"'{t.value}'" for t in ObjectType)
 
         with self._conn_manager.acquire_connection(env_name, db_name) as conn:
             use_dba = self._has_dba_view_access(conn, env_name, db_name)
@@ -75,7 +157,7 @@ class OracleRepository(IOracleRepository):
                     SELECT OWNER, OBJECT_NAME, OBJECT_TYPE, STATUS
                     FROM {view_name}
                     WHERE OWNER = :owner
-                      AND OBJECT_TYPE IN ('PROCEDURE', 'TYPE')
+                      AND OBJECT_TYPE IN ({supported_types_sql})
                       AND OBJECT_NAME IN ({bind_placeholders})
                     ORDER BY OBJECT_NAME, OBJECT_TYPE
                 """
@@ -121,6 +203,11 @@ class OracleRepository(IOracleRepository):
         clean_type = object_type.strip().upper()
 
         with self._conn_manager.acquire_connection(env_name, db_name) as conn:
+            if clean_type not in PLSQL_SOURCE_TYPES:
+                return self._get_metadata_ddl(
+                    conn, env_name, db_name, clean_owner, clean_name, clean_type
+                )
+
             use_dba = self._has_dba_view_access(conn, env_name, db_name)
             source_view = "DBA_SOURCE" if use_dba else "ALL_SOURCE"
 
@@ -130,9 +217,21 @@ class OracleRepository(IOracleRepository):
                 WHERE OWNER = :owner
                   AND NAME = :name
                   AND TYPE IN (:primary_type, :secondary_type)
-                ORDER BY CASE TYPE WHEN 'TYPE' THEN 1 WHEN 'TYPE BODY' THEN 2 ELSE 1 END, LINE ASC
+                ORDER BY CASE TYPE
+                           WHEN 'TYPE' THEN 1
+                           WHEN 'TYPE BODY' THEN 2
+                           WHEN 'PACKAGE' THEN 1
+                           WHEN 'PACKAGE BODY' THEN 2
+                           ELSE 1
+                         END,
+                         LINE ASC
             """
-            secondary = "TYPE BODY" if clean_type == "TYPE" else clean_type
+            if clean_type == "TYPE":
+                secondary = "TYPE BODY"
+            elif clean_type == "PACKAGE":
+                secondary = "PACKAGE BODY"
+            else:
+                secondary = clean_type
 
             try:
                 with conn.cursor() as cur:
@@ -151,7 +250,7 @@ class OracleRepository(IOracleRepository):
                     body_lines: list[str] = []
                     for row_type, _line, text in cur:
                         chunk = text if text is not None else ""
-                        if row_type == "TYPE BODY":
+                        if row_type in ("TYPE BODY", "PACKAGE BODY"):
                             body_lines.append(chunk)
                         else:
                             spec_lines.append(chunk)
@@ -191,7 +290,7 @@ class OracleRepository(IOracleRepository):
                     SELECT NAME, TYPE, LINE, TEXT
                     FROM {source_view}
                     WHERE OWNER = :owner
-                      AND TYPE IN ('PROCEDURE', 'TYPE', 'TYPE BODY')
+                      AND TYPE IN ('PROCEDURE', 'FUNCTION', 'TYPE', 'TYPE BODY')
                       AND NAME IN ({bind_placeholders})
                     ORDER BY NAME ASC,
                              CASE TYPE WHEN 'TYPE' THEN 1 WHEN 'TYPE BODY' THEN 2 ELSE 1 END,
@@ -211,8 +310,9 @@ class OracleRepository(IOracleRepository):
         result: dict[tuple[str, str], str] = {}
         all_names = {name for (name, _) in buffers}
         for name in all_names:
-            if (name, "PROCEDURE") in buffers:
-                result[(name, "PROCEDURE")] = "".join(buffers[(name, "PROCEDURE")])
+            for single_type in ("PROCEDURE", "FUNCTION"):
+                if (name, single_type) in buffers:
+                    result[(name, single_type)] = "".join(buffers[(name, single_type)])
             if (name, "TYPE") in buffers:
                 spec = "".join(buffers[(name, "TYPE")])
                 if (name, "TYPE BODY") in buffers:

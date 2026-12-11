@@ -30,7 +30,15 @@ from ora_compare.application.services.compare_engine_service import CompareEngin
 from ora_compare.application.services.prefix_mapping_service import PrefixMappingService
 from ora_compare.application.services.source_extractor_service import SourceExtractorService
 from ora_compare.domain.interfaces import IConfigRepository
-from ora_compare.domain.models import CompareResult, CompareStatus, LookupStatus
+from ora_compare.domain.models import CompareResult, CompareStatus, LookupStatus, ObjectType
+
+_KNOWN_TYPE_FOLDERS = {t.value for t in ObjectType} | {
+    "TYPE_BODY",
+    "PACKAGE",
+    "PACKAGE_BODY",
+    "VIEW",
+    "TRIGGER",
+}
 
 _EXPORT_BANNER_RE = re.compile(
     r"^\s*-{5,}\s*\n\s*--\s*New\s+[A-Z0-9_ ]+\s*\n\s*--[^\n]+\n\s*-{5,}\s*\n?",
@@ -45,7 +53,9 @@ _CREATE_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _OBJ_TYPE_DETECT_RE = re.compile(
-    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(PROCEDURE|TYPE)\b|\b(PROCEDURE|TYPE)\s+\"?[A-Z0-9_$#]+\"?",
+    r"\bCREATE\s+(?:GLOBAL\s+TEMPORARY\s+|OR\s+REPLACE\s+)?"
+    r"(PROCEDURE|FUNCTION|TYPE|TABLE)\b"
+    r"|\b(PROCEDURE|FUNCTION|TYPE|TABLE)\s+\"?[A-Z0-9_$#]+\"?",
     re.IGNORECASE,
 )
 
@@ -70,7 +80,7 @@ def build_compare_result_safe(**kwargs) -> CompareResult:
 def normalize_exported_ddl_for_compare(sql_text: str) -> str:
     """
     Menghapus wrapper hasil export (banner `--New ...`, `CREATE OR REPLACE`, kualifikasi `"OWNER".`,
-    dan terminator `/`) agar perbandingan antara file hasil export dengan raw ALL_SOURCE akurat.
+    dan terminator `/`) agar perbandingan antara file hasil export dengan DDL DB akurat.
     """
     if not sql_text:
         return ""
@@ -96,7 +106,9 @@ def detect_sql_object_type(sql_text: str, fallback: str = "PROCEDURE") -> str:
     if not m:
         return fallback
     found = (m.group(1) or m.group(2) or fallback).strip().upper()
-    return "TYPE" if found == "TYPE" else "PROCEDURE"
+    if found in {"TABLE", "TYPE", "FUNCTION", "PROCEDURE"}:
+        return found
+    return fallback
 
 
 def collect_local_sql_files(
@@ -107,8 +119,9 @@ def collect_local_sql_files(
 ) -> list[tuple[str, str, Path]]:
     """
     Mengembalikan list `(owner, object_name, file_path)` dari folder lokal.
-    Jika struktur folder berbentuk `<ENV>/<SCHEMA>/<OBJECT>.sql`, nama schema otomatis
-    diambil dari folder induknya.
+    Mendukung struktur:
+    - `<ENV>/<SCHEMA>/<OBJECT>.sql`
+    - `<ENV>/<SCHEMA>/<OBJECT_TYPE>/<OBJECT>.sql`
     """
     if not folder.is_dir():
         return []
@@ -124,7 +137,9 @@ def collect_local_sql_files(
             continue
 
         rel_parts = fpath.resolve().relative_to(resolved_root).parts
-        if len(rel_parts) >= 2:
+        if len(rel_parts) >= 3 and rel_parts[-2].strip().upper() in _KNOWN_TYPE_FOLDERS:
+            inferred_owner = rel_parts[-3].strip().upper() or default_owner
+        elif len(rel_parts) >= 2 and rel_parts[-2].strip().upper() not in _KNOWN_TYPE_FOLDERS:
             inferred_owner = rel_parts[-2].strip().upper() or default_owner
         else:
             folder_name = resolved_root.name.strip().upper()
@@ -172,6 +187,14 @@ class LocalVsDbCompareWorker(QThread):
     def cancel(self) -> None:
         self._cancel_event.set()
 
+    def _infer_type_from_path_or_sql(self, file_path: Path, raw_sql: str) -> str:
+        if self._object_type_mode != "AUTO":
+            return self._object_type_mode
+        parent_name = file_path.parent.name.strip().upper()
+        if parent_name in {"PROCEDURE", "FUNCTION", "TYPE", "TABLE"}:
+            return parent_name
+        return detect_sql_object_type(raw_sql)
+
     def run(self) -> None:
         results: list[CompareResult] = []
         left_sql_map: dict[tuple[str, str], str] = {}
@@ -186,11 +209,7 @@ class LocalVsDbCompareWorker(QThread):
                 self.progress_updated.emit(idx, total, f"{owner}.{obj_name}")
 
                 raw_local_sql = file_path.read_text(encoding="utf-8", errors="replace")
-                obj_type = (
-                    detect_sql_object_type(raw_local_sql)
-                    if self._object_type_mode == "AUTO"
-                    else self._object_type_mode
-                )
+                obj_type = self._infer_type_from_path_or_sql(file_path, raw_local_sql)
 
                 left_display_sql = (
                     normalize_exported_ddl_for_compare(raw_local_sql)
@@ -329,7 +348,6 @@ class LocalCompareDialog(QDialog):
         self.tabs.addTab(self._build_local_vs_local_tab(), "Local Folder / File vs Local Folder / File")
         root.addWidget(self.tabs, 1)
 
-        # Progress bar untuk proses compare ke DB
         prog_row = QHBoxLayout()
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
@@ -338,7 +356,6 @@ class LocalCompareDialog(QDialog):
         prog_row.addWidget(self.lbl_progress)
         root.addLayout(prog_row)
 
-        # Action bar bawah
         btn_row = QHBoxLayout()
         btn_row.addStretch()
         self.btn_run_local_cmp = QPushButton("Run Local Compare")
@@ -404,7 +421,7 @@ class LocalCompareDialog(QDialog):
         tgt_form.addRow("Target Connection:", tgt_row)
 
         self.cmb_db_obj_type = QComboBox()
-        self.cmb_db_obj_type.addItems(["AUTO", "PROCEDURE", "TYPE"])
+        self.cmb_db_obj_type.addItems(["AUTO", "PROCEDURE", "FUNCTION", "TYPE", "TABLE"])
         tgt_form.addRow("Object Type:", self.cmb_db_obj_type)
         layout.addWidget(tgt_group)
         layout.addStretch()
@@ -489,7 +506,6 @@ class LocalCompareDialog(QDialog):
             return
         self.txt_db_local_dir.setText(folder)
         p = Path(folder)
-        # Jika user langsung memilih folder schema (misal export\DEV\SRR), isi Default Schema otomatis
         if p.parent.name.upper() in {"DEV", "SIT", "UAT", "PROD", "LOCAL"} and p.name:
             self.txt_db_default_owner.setText(p.name.upper())
             self.txt_db_source_label.setText(p.parent.name.upper())
@@ -650,7 +666,6 @@ class LocalCompareDialog(QDialog):
                 QMessageBox.warning(self, "Validation", "Tidak ditemukan file .sql di folder Left.")
                 return
 
-            # Index file di folder Right berdasarkan object_name
             right_by_name: dict[str, Path] = {}
             for _r_owner, r_obj, r_fpath in right_entries:
                 right_by_name.setdefault(r_obj, r_fpath)

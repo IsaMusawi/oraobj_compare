@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ora_compare.application.services.sql_export_service import SqlExportService
+from ora_compare.application.services.sql_export_service import SqlExportService, sanitize_type_folder_name
 from ora_compare.domain.models import CompareResult, LookupStatus
 
 
@@ -30,11 +30,11 @@ def build_source_at_paths(
     base_dir: Path,
     *,
     use_env_schema_subfolders: bool = False,
+    use_type_subfolders: bool = False,
     only_existing_files: bool = False,
 ) -> list[str]:
     """
-    Menghasilkan daftar path + nama file SQL untuk Source dengan prefix '@',
-    contoh: @C:\\Users\\muhammada27\\Documents\\SM_PROJECT\\db_div\\USP_GET_CONTRACT.sql
+    Menghasilkan daftar path + nama file SQL untuk Source dengan prefix '@'.
     """
     resolved_base = base_dir.resolve()
     lines: list[str] = []
@@ -49,10 +49,12 @@ def build_source_at_paths(
             continue
 
         file_name = obj_name if obj_name.lower().endswith(".sql") else f"{obj_name}.sql"
+        full_path = resolved_base
         if use_env_schema_subfolders:
-            full_path = resolved_base / res.source_env.strip() / res.owner.strip() / file_name
-        else:
-            full_path = resolved_base / file_name
+            full_path = full_path / res.source_env.strip() / res.owner.strip()
+        if use_type_subfolders and (res.object_type or "").strip():
+            full_path = full_path / sanitize_type_folder_name(res.object_type)
+        full_path = full_path / file_name
 
         if only_existing_files and not full_path.is_file():
             continue
@@ -76,11 +78,12 @@ class SourceScriptPathDialog(QDialog):
         merged_entries: dict[tuple[str, str, str], dict[str, str]],
         fetch_source_sql: Callable[[CompareResult], str],
         export_batch_callback: Callable[..., Path],
+        default_group_by_type: bool = False,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Generate Source Script Paths (@path\\file.sql)")
-        self.resize(820, 520)
+        self.resize(860, 520)
 
         self._all_results = all_results
         self._filtered_results = filtered_results
@@ -88,6 +91,7 @@ class SourceScriptPathDialog(QDialog):
         self._merged_entries = merged_entries
         self._fetch_source_sql = fetch_source_sql
         self._export_batch_callback = export_batch_callback
+        self._default_group_by_type = default_group_by_type
 
         self._merged_source_keys: set[tuple[str, str]] = {
             (v["owner"].strip().upper(), v["source_object_name"].strip().upper())
@@ -103,7 +107,6 @@ class SourceScriptPathDialog(QDialog):
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
 
-        # Baris 1: Pemilihan Folder Target Path
         folder_row = QHBoxLayout()
         folder_row.addWidget(QLabel("Source Folder:"))
         self.txt_folder = QLineEdit(str(Path("export").resolve()))
@@ -112,7 +115,6 @@ class SourceScriptPathDialog(QDialog):
         folder_row.addWidget(self.btn_browse)
         layout.addLayout(folder_row)
 
-        # Baris 2: Opsi Scope & Struktur Path
         opt_row = QHBoxLayout()
         opt_row.addWidget(QLabel("Scope:"))
         self.cmb_scope = QComboBox()
@@ -122,21 +124,23 @@ class SourceScriptPathDialog(QDialog):
         self.cmb_scope.addItem("Merged Source Objects Only", "MERGED")
         opt_row.addWidget(self.cmb_scope)
 
-        self.chk_subfolders = QCheckBox("Gunakan subfolder <ENV>/<SCHEMA>")
+        self.chk_subfolders = QCheckBox("Subfolder <ENV>/<SCHEMA>")
         self.chk_subfolders.setChecked(True)
-        self.chk_subfolders.setToolTip(
-            "Centang untuk struktur export/<ENV>/<OWNER>/<OBJECT>.sql; "
-            "hapus centang untuk folder datar seperti C:\\...\\db_div\\<OBJECT>.sql"
-        )
         opt_row.addWidget(self.chk_subfolders)
 
-        self.chk_existing_only = QCheckBox("Hanya file yang ada di folder")
+        self.chk_type_subfolders = QCheckBox("Subfolder <OBJECT_TYPE>")
+        self.chk_type_subfolders.setChecked(self._default_group_by_type)
+        self.chk_type_subfolders.setToolTip(
+            "Kelompokkan berdasarkan tipe object (TABLE, TYPE, FUNCTION, PROCEDURE)"
+        )
+        opt_row.addWidget(self.chk_type_subfolders)
+
+        self.chk_existing_only = QCheckBox("Hanya file yang ada")
         self.chk_existing_only.setChecked(False)
         opt_row.addWidget(self.chk_existing_only)
         opt_row.addStretch()
         layout.addLayout(opt_row)
 
-        # Baris 3: Kontrol Checklist & Legenda Status Merging
         check_bar = QHBoxLayout()
         self.btn_check_all = QPushButton("Select All")
         self.btn_uncheck_all = QPushButton("Unselect All")
@@ -157,13 +161,11 @@ class SourceScriptPathDialog(QDialog):
         check_bar.addWidget(self.lbl_legend)
         layout.addLayout(check_bar)
 
-        # Daftar Checklist Path
         self.lst_paths = QListWidget()
         self.lst_paths.setFont(QFont("Consolas", 9))
         self.lst_paths.setAlternatingRowColors(False)
         layout.addWidget(self.lst_paths, 1)
 
-        # Footer Action Bar
         footer_row = QHBoxLayout()
         self.lbl_count = QLabel("Selected: 0 / 0 file (Merged: 0)")
         self.lbl_count.setStyleSheet("font-weight: bold;")
@@ -185,11 +187,11 @@ class SourceScriptPathDialog(QDialog):
         footer_row.addWidget(self.btn_close)
         layout.addLayout(footer_row)
 
-        # Signals
         self.btn_browse.clicked.connect(self._on_browse_folder)
         self.txt_folder.textChanged.connect(lambda: self._refresh_list())
         self.cmb_scope.currentIndexChanged.connect(lambda: self._refresh_list())
         self.chk_subfolders.toggled.connect(lambda: self._refresh_list())
+        self.chk_type_subfolders.toggled.connect(lambda: self._refresh_list())
         self.chk_existing_only.toggled.connect(lambda: self._refresh_list())
 
         self.btn_check_all.clicked.connect(self._check_all_items)
@@ -239,6 +241,7 @@ class SourceScriptPathDialog(QDialog):
 
         resolved_base = Path(folder_text).resolve()
         use_subfolders = self.chk_subfolders.isChecked()
+        use_type_subfolders = self.chk_type_subfolders.isChecked()
         only_existing = self.chk_existing_only.isChecked()
         seen_paths: set[str] = set()
 
@@ -255,10 +258,12 @@ class SourceScriptPathDialog(QDialog):
                 continue
 
             file_name = obj_name if obj_name.lower().endswith(".sql") else f"{obj_name}.sql"
+            full_path = resolved_base
             if use_subfolders:
-                full_path = resolved_base / res.source_env.strip() / res.owner.strip() / file_name
-            else:
-                full_path = resolved_base / file_name
+                full_path = full_path / res.source_env.strip() / res.owner.strip()
+            if use_type_subfolders and (res.object_type or "").strip():
+                full_path = full_path / sanitize_type_folder_name(res.object_type)
+            full_path = full_path / file_name
 
             if only_existing and not full_path.is_file():
                 continue
@@ -380,6 +385,7 @@ class SourceScriptPathDialog(QDialog):
 
         base_dir = Path(folder_text)
         use_subfolders = self.chk_subfolders.isChecked()
+        use_type_subfolders = self.chk_type_subfolders.isChecked()
         preserved_paths = {entry["at_path"] for entry in checked}
         exported = 0
 
@@ -407,9 +413,15 @@ class SourceScriptPathDialog(QDialog):
                     res.excel_object_name,
                     sql_text,
                     object_type=res.object_type,
+                    group_by_type=use_type_subfolders,
                 )
             else:
-                base_dir.mkdir(parents=True, exist_ok=True)
+                out_dir = (
+                    base_dir / sanitize_type_folder_name(res.object_type)
+                    if use_type_subfolders and (res.object_type or "").strip()
+                    else base_dir
+                )
+                out_dir.mkdir(parents=True, exist_ok=True)
                 file_name = (
                     res.excel_object_name
                     if res.excel_object_name.lower().endswith(".sql")
@@ -421,7 +433,7 @@ class SourceScriptPathDialog(QDialog):
                     object_name=res.excel_object_name,
                     object_type=res.object_type,
                 )
-                (base_dir / file_name).write_text(compilable_sql, encoding="utf-8")
+                (out_dir / file_name).write_text(compilable_sql, encoding="utf-8")
             exported += 1
 
         self._refresh_list(preserve_checked_paths=preserved_paths)

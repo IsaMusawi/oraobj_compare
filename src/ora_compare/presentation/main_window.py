@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QGroupBox,
     QHBoxLayout,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QSplitter,
     QStyle,
     QTableView,
@@ -34,7 +36,7 @@ from PySide6.QtWidgets import (
 from ora_compare.application.services.compare_engine_service import CompareEngineService
 from ora_compare.application.services.prefix_mapping_service import PrefixMappingService
 from ora_compare.application.services.source_extractor_service import SourceExtractorService
-from ora_compare.application.services.sql_export_service import SqlExportService
+from ora_compare.application.services.sql_export_service import SqlExportService, sanitize_type_folder_name
 from ora_compare.application.use_cases.run_batch_compare import RunBatchCompareUseCase
 from ora_compare.domain.interfaces import (
     IConfigRepository,
@@ -42,7 +44,14 @@ from ora_compare.domain.interfaces import (
     IOracleRepository,
     ISecretStore,
 )
-from ora_compare.domain.models import CompareResult, CompareStatus, ExcelObjectInput, LookupStatus, SchemaProgress
+from ora_compare.domain.models import (
+    CompareResult,
+    CompareStatus,
+    ExcelObjectInput,
+    LookupStatus,
+    OBJECT_TYPE_EXPORT_ORDER,
+    SchemaProgress,
+)
 from ora_compare.infrastructure.excel.excel_reader import ExcelReaderService
 from ora_compare.infrastructure.oracle.connection_manager import OracleConnectionManager
 from ora_compare.presentation.models.result_table_model import ResultTableModel
@@ -53,6 +62,97 @@ from ora_compare.presentation.widgets.prefix_dialog import PrefixMappingDialog
 from ora_compare.presentation.widgets.sheet_select_dialog import ExcelSheetSelectionDialog
 from ora_compare.presentation.widgets.source_path_dialog import SourceScriptPathDialog, build_source_at_paths
 from ora_compare.presentation.workers.compare_worker import BatchCompareWorker
+
+
+class ExportByTypeDialog(QDialog):
+    """Dialog konfigurasi ekspor SQL berdasarkan OBJECT_TYPE (TABLE, TYPE, FUNCTION, PROCEDURE, dll.)."""
+
+    def __init__(self, available_types: list[str], parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Export SQL by Object Type")
+        self.resize(520, 340)
+        self._type_checkboxes: dict[str, QCheckBox] = {}
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        dir_row = QHBoxLayout()
+        self.txt_dir = QLineEdit(str(Path("export").resolve()))
+        btn_browse = QPushButton("Browse...")
+        dir_row.addWidget(self.txt_dir, 1)
+        dir_row.addWidget(btn_browse)
+        form.addRow("Export Folder:", dir_row)
+
+        types_box = QGroupBox("Pilih Object Type yang Akan Diekspor")
+        types_lay = QHBoxLayout(types_box)
+        sorted_types = sorted(
+            available_types,
+            key=lambda t: (OBJECT_TYPE_EXPORT_ORDER.get(t, 99), t),
+        )
+        for obj_type in sorted_types:
+            chk = QCheckBox(obj_type)
+            chk.setChecked(True)
+            self._type_checkboxes[obj_type] = chk
+            types_lay.addWidget(chk)
+        types_lay.addStretch()
+        form.addRow(types_box)
+
+        side_row = QHBoxLayout()
+        self.chk_include_source = QCheckBox("Export Source")
+        self.chk_include_source.setChecked(True)
+        self.chk_include_target = QCheckBox("Export Target")
+        self.chk_include_target.setChecked(False)
+        side_row.addWidget(self.chk_include_source)
+        side_row.addWidget(self.chk_include_target)
+        side_row.addStretch()
+        form.addRow("Side:", side_row)
+
+        self.rb_folder_per_type = QRadioButton(
+            "Folder per Type (<ENV>/<SCHEMA>/<OBJECT_TYPE>/<OBJECT>.sql)"
+        )
+        self.rb_single_file_per_type = QRadioButton(
+            "1 File Gabungan per Type (<ENV>/<SCHEMA>/01_TABLE.sql, 02_TYPE.sql, 03_FUNCTION.sql, ...)"
+        )
+        self.rb_folder_per_type.setChecked(True)
+        form.addRow("Format:", self.rb_folder_per_type)
+        form.addRow("", self.rb_single_file_per_type)
+
+        self.chk_only_diff = QCheckBox("Hanya object dengan status DIFFERENT")
+        self.chk_only_diff.setChecked(False)
+        form.addRow("Filter:", self.chk_only_diff)
+
+        layout.addLayout(form)
+        layout.addStretch()
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_ok = QPushButton("Export Now")
+        btn_ok.setStyleSheet("font-weight: bold; background-color: #2563EB; color: white; padding: 5px 14px;")
+        btn_cancel = QPushButton("Cancel")
+        btn_row.addWidget(btn_ok)
+        btn_row.addWidget(btn_cancel)
+        layout.addLayout(btn_row)
+
+        btn_browse.clicked.connect(self._on_browse)
+        btn_ok.clicked.connect(self._on_accept)
+        btn_cancel.clicked.connect(self.reject)
+
+    def _on_browse(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Select Export Directory", self.txt_dir.text())
+        if folder:
+            self.txt_dir.setText(folder)
+
+    def _on_accept(self) -> None:
+        if not self.selected_types():
+            QMessageBox.warning(self, "Validation", "Pilih minimal satu Object Type.")
+            return
+        if not self.chk_include_source.isChecked() and not self.chk_include_target.isChecked():
+            QMessageBox.warning(self, "Validation", "Pilih minimal Source atau Target.")
+            return
+        self.accept()
+
+    def selected_types(self) -> set[str]:
+        return {t for t, chk in self._type_checkboxes.items() if chk.isChecked()}
 
 
 class MainWindow(QMainWindow):
@@ -70,7 +170,7 @@ class MainWindow(QMainWindow):
         export_service: SqlExportService,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("Oracle Database Object Comparator (Procedure & Type)")
+        self.setWindowTitle("Oracle Database Object Comparator (Procedure, Function, Type & Table)")
         self.resize(1440, 900)
 
         self._config_repo = config_repo
@@ -87,6 +187,9 @@ class MainWindow(QMainWindow):
         self._settings = QSettings("OraCompare", "OraCompareApp")
         self._skip_batch_replace_warning: bool = self._settings.value(
             "export/skip_batch_replace_warning", False, type=bool
+        )
+        self._group_export_by_type: bool = self._settings.value(
+            "export/group_by_type", False, type=bool
         )
 
         self._excel_path: Optional[Path] = None
@@ -167,7 +270,6 @@ class MainWindow(QMainWindow):
         row1_layout = QHBoxLayout()
         row1_layout.setSpacing(8)
 
-        # --- Grup 1: Input & Source ---
         grp_input = QGroupBox("Input && Source")
         grp_input.setStyleSheet(group_css)
         lay_input = QHBoxLayout(grp_input)
@@ -193,7 +295,6 @@ class MainWindow(QMainWindow):
         lay_input.addWidget(self.btn_select_sheets)
         lay_input.addWidget(self.btn_compare_local)
 
-        # --- Grup 2: Configuration ---
         grp_cfg = QGroupBox("Configuration")
         grp_cfg.setStyleSheet(group_css)
         lay_cfg = QHBoxLayout(grp_cfg)
@@ -211,7 +312,6 @@ class MainWindow(QMainWindow):
         lay_cfg.addWidget(self.btn_conn_cfg)
         lay_cfg.addWidget(self.btn_prefix_cfg)
 
-        # --- Grup 3: Scripts & Reports ---
         grp_reports = QGroupBox("Scripts && Reports")
         grp_reports.setStyleSheet(group_css)
         lay_reports = QHBoxLayout(grp_reports)
@@ -241,7 +341,6 @@ class MainWindow(QMainWindow):
         row2_layout = QHBoxLayout()
         row2_layout.setSpacing(8)
 
-        # --- Grup 4: Compare Execution ---
         grp_exec = QGroupBox("Compare Execution")
         grp_exec.setStyleSheet(group_css)
         lay_exec = QHBoxLayout(grp_exec)
@@ -286,7 +385,6 @@ class MainWindow(QMainWindow):
         lay_exec.addWidget(self.btn_run)
         lay_exec.addWidget(self.btn_cancel)
 
-        # --- Grup 5: Export & Merging ---
         grp_export = QGroupBox("Export && Merging")
         grp_export.setStyleSheet(group_css)
         lay_export = QHBoxLayout(grp_export)
@@ -295,7 +393,7 @@ class MainWindow(QMainWindow):
 
         self.btn_save_merging = QPushButton("Save Merging")
         self.btn_save_merging.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton))
-        self.btn_save_merging.setToolTip("Simpan hasil merging SQL ke folder export/<ENV>/<SCHEMA>/ [Ctrl+S]")
+        self.btn_save_merging.setToolTip("Simpan hasil merging SQL ke folder export/ [Ctrl+S]")
         if is_dark:
             self.btn_save_merging.setStyleSheet(
                 "font-weight: bold; background-color: #065F46; color: #ECFDF5; "
@@ -313,7 +411,19 @@ class MainWindow(QMainWindow):
 
         self.btn_export_batch = QPushButton("Export Batch Folder")
         self.btn_export_batch.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DirIcon))
-        self.btn_export_batch.setToolTip("Ekspor seluruh object hasil compare ke struktur folder export/<ENV>/<SCHEMA>/")
+        self.btn_export_batch.setToolTip("Ekspor seluruh object hasil compare ke struktur folder export/")
+
+        self.btn_export_by_type = QPushButton("Export by Type...")
+        self.btn_export_by_type.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_FileDialogListView))
+        self.btn_export_by_type.setToolTip(
+            "Ekspor SQL berdasarkan OBJECT_TYPE (TABLE, TYPE, FUNCTION, PROCEDURE) ke folder atau 1 file gabungan per tipe"
+        )
+
+        self.chk_group_by_type = QCheckBox("Group by Type")
+        self.chk_group_by_type.setChecked(self._group_export_by_type)
+        self.chk_group_by_type.setToolTip(
+            "Kelompokkan hasil Export Batch Folder & Save Merging ke subfolder <ENV>/<SCHEMA>/<OBJECT_TYPE>/"
+        )
 
         self.chk_confirm_batch_replace = QCheckBox("Confirm Replace")
         self.chk_confirm_batch_replace.setChecked(not self._skip_batch_replace_warning)
@@ -324,6 +434,8 @@ class MainWindow(QMainWindow):
         lay_export.addWidget(self.btn_save_merging)
         lay_export.addWidget(self.btn_export_single)
         lay_export.addWidget(self.btn_export_batch)
+        lay_export.addWidget(self.btn_export_by_type)
+        lay_export.addWidget(self.chk_group_by_type)
         lay_export.addWidget(self.chk_confirm_batch_replace)
 
         row2_layout.addWidget(grp_exec, 1)
@@ -335,8 +447,8 @@ class MainWindow(QMainWindow):
         # =====================================================================
         dash_bar = QHBoxLayout()
         self.lbl_summary = QLabel(
-            "Total: 0 | Proc: 0 | Type: 0 | Found: 0 | Not Found: 0 | Same: 0 | Diff: 0 | Error: 0 | "
-            "Schemas: 0 (Compared: 0, Pending: 0)"
+            "Total: 0 | Proc: 0 | Func: 0 | Type: 0 | Table: 0 | Found: 0 | Not Found: 0 | "
+            "Same: 0 | Diff: 0 | Error: 0 | Schemas: 0 (Compared: 0, Pending: 0)"
         )
         self.lbl_summary.setStyleSheet("font-weight: bold; padding: 4px;")
         self.progress_bar = QProgressBar()
@@ -363,7 +475,7 @@ class MainWindow(QMainWindow):
 
         filter_bar = QHBoxLayout()
         self.txt_search = QLineEdit()
-        self.txt_search.setPlaceholderText("Filter object, type, or schema...")
+        self.txt_search.setPlaceholderText("Filter object, type (PROCEDURE/FUNCTION/TYPE/TABLE), or schema...")
         self.cmb_status_filter = QComboBox()
         self.cmb_status_filter.addItems(["ALL", "DIFFERENT", "SAME", "NOT FOUND", "N/A", "ERROR"])
         self.cmb_candidate_select = QComboBox()
@@ -411,6 +523,8 @@ class MainWindow(QMainWindow):
         self.diff_viewer.content_merged.connect(self._on_diff_content_merged)
         self.btn_export_single.clicked.connect(self._on_export_single)
         self.btn_export_batch.clicked.connect(self._on_export_batch)
+        self.btn_export_by_type.clicked.connect(self._on_export_by_type)
+        self.chk_group_by_type.toggled.connect(self._set_group_export_by_type)
         self.chk_confirm_batch_replace.toggled.connect(
             lambda checked: self._set_skip_batch_replace_warning(not checked)
         )
@@ -425,12 +539,30 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("F5"), self, activated=self._on_run_compare)
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self._on_save_merging)
 
+    def _set_group_export_by_type(self, enabled: bool) -> None:
+        self._group_export_by_type = enabled
+        self._settings.setValue("export/group_by_type", enabled)
+
     def _set_skip_batch_replace_warning(self, skip: bool) -> None:
         self._skip_batch_replace_warning = skip
         self._settings.setValue("export/skip_batch_replace_warning", skip)
         self.chk_confirm_batch_replace.blockSignals(True)
         self.chk_confirm_batch_replace.setChecked(not skip)
         self.chk_confirm_batch_replace.blockSignals(False)
+
+    def _planned_batch_path(
+        self,
+        base_dir: Path,
+        env_name: str,
+        owner: str,
+        object_name: str,
+        object_type: str,
+        group_by_type: bool,
+    ) -> Path:
+        folder = base_dir / env_name.upper() / owner.upper()
+        if group_by_type and object_type.strip():
+            folder = folder / sanitize_type_folder_name(object_type)
+        return folder / f"{object_name.upper()}.sql"
 
     def _confirm_overwrite_files(
         self,
@@ -439,10 +571,6 @@ class MainWindow(QMainWindow):
         *,
         allow_suppress_option: bool = False,
     ) -> bool:
-        """
-        Menampilkan dialog konfirmasi jika terdapat file yang sudah ada dan akan ditimpa.
-        Opsi 'Jangan tampilkan notifikasi ini lagi' hanya diaktifkan untuk Export Batch Folder.
-        """
         existing: list[Path] = []
         seen: set[Path] = set()
         for p in target_paths:
@@ -819,16 +947,17 @@ class MainWindow(QMainWindow):
 
     def _update_dashboard_summary(self, results: list[CompareResult]) -> None:
         total = len(results) if results else len(self._excel_items)
-        proc = (
-            sum(1 for r in results if r.object_type == "PROCEDURE")
-            if results
-            else sum(1 for i in self._excel_items if i.object_type and i.object_type.value == "PROCEDURE")
-        )
-        typ = (
-            sum(1 for r in results if r.object_type == "TYPE")
-            if results
-            else sum(1 for i in self._excel_items if i.object_type and i.object_type.value == "TYPE")
-        )
+
+        def _count_type(type_name: str) -> int:
+            if results:
+                return sum(1 for r in results if (r.object_type or "").upper() == type_name)
+            return sum(1 for i in self._excel_items if i.object_type and i.object_type.value == type_name)
+
+        proc = _count_type("PROCEDURE")
+        func = _count_type("FUNCTION")
+        typ = _count_type("TYPE")
+        tbl = _count_type("TABLE")
+
         found = sum(1 for r in results if r.target_status == LookupStatus.FOUND)
         not_found = sum(1 for r in results if r.target_status == LookupStatus.NOT_FOUND)
         same = sum(1 for r in results if r.compare_status == CompareStatus.SAME)
@@ -843,8 +972,8 @@ class MainWindow(QMainWindow):
         pending_sch = max(total_sch - compared_sch, 0)
 
         self.lbl_summary.setText(
-            f"Total: {total} | Proc: {proc} | Type: {typ} | Found: {found} | Not Found: {not_found} | "
-            f"Same: {same} | Diff: {diff} | Error: {err} | "
+            f"Total: {total} | Proc: {proc} | Func: {func} | Type: {typ} | Table: {tbl} | "
+            f"Found: {found} | Not Found: {not_found} | Same: {same} | Diff: {diff} | Error: {err} | "
             f"Schemas: {total_sch} (Compared: {compared_sch}, Pending: {pending_sch})"
         )
 
@@ -856,6 +985,9 @@ class MainWindow(QMainWindow):
             return
         res = self._selected_result
         out_dir = Path(folder)
+        if self._group_export_by_type and (res.object_type or "").strip():
+            out_dir = out_dir / sanitize_type_folder_name(res.object_type)
+
         if self._current_left_sql:
             self._export_service.export_single_source(
                 out_dir,
@@ -882,16 +1014,21 @@ class MainWindow(QMainWindow):
         if not results:
             return
         base_dir = Path("export")
+        group_by_type = self._group_export_by_type
 
         planned_paths: list[Path] = []
         for res in results:
             if res.source_status == LookupStatus.FOUND:
                 planned_paths.append(
-                    base_dir / res.source_env.upper() / res.owner.upper() / f"{res.excel_object_name.upper()}.sql"
+                    self._planned_batch_path(
+                        base_dir, res.source_env, res.owner, res.excel_object_name, res.object_type, group_by_type
+                    )
                 )
             if res.target_status == LookupStatus.FOUND and res.matched_target_name:
                 planned_paths.append(
-                    base_dir / res.target_env.upper() / res.owner.upper() / f"{res.matched_target_name.upper()}.sql"
+                    self._planned_batch_path(
+                        base_dir, res.target_env, res.owner, res.matched_target_name, res.object_type, group_by_type
+                    )
                 )
 
         if not self._confirm_overwrite_files(
@@ -904,14 +1041,7 @@ class MainWindow(QMainWindow):
         count = 0
         for res in results:
             if res.source_status == LookupStatus.FOUND:
-                local_left = self._local_left_sql_map.get((res.owner, res.excel_object_name))
-                s_sql = (
-                    local_left
-                    if local_left is not None
-                    else self._extractor_service.get_source(
-                        res.source_env, res.source_db, res.owner, res.excel_object_name, res.object_type
-                    )
-                )
+                s_sql = self._fetch_source_sql_for_result(res)
                 self._export_service.export_batch_item(
                     base_dir,
                     res.source_env,
@@ -919,17 +1049,11 @@ class MainWindow(QMainWindow):
                     res.excel_object_name,
                     s_sql,
                     object_type=res.object_type,
+                    group_by_type=group_by_type,
                 )
                 count += 1
             if res.target_status == LookupStatus.FOUND and res.matched_target_name:
-                local_right = self._local_right_sql_map.get((res.owner, res.matched_target_name))
-                t_sql = (
-                    local_right
-                    if local_right is not None
-                    else self._extractor_service.get_source(
-                        res.target_env, res.target_db, res.owner, res.matched_target_name, res.object_type
-                    )
-                )
+                t_sql = self._fetch_target_sql_for_result(res)
                 self._export_service.export_batch_item(
                     base_dir,
                     res.target_env,
@@ -937,16 +1061,56 @@ class MainWindow(QMainWindow):
                     res.matched_target_name,
                     t_sql,
                     object_type=res.object_type,
+                    group_by_type=group_by_type,
                 )
                 count += 1
         QMessageBox.information(
             self, "Batch Export", f"Berhasil mengekspor {count} file SQL ke folder '{base_dir.resolve()}'."
         )
 
+    def _on_export_by_type(self) -> None:
+        results = self.result_model.all_results()
+        if not results:
+            QMessageBox.warning(self, "Validation", "Jalankan compare terlebih dahulu.")
+            return
+
+        available_types = sorted({(r.object_type or "UNKNOWN").strip().upper() for r in results})
+        dlg = ExportByTypeDialog(available_types, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        target_results = (
+            [r for r in results if r.compare_status == CompareStatus.DIFFERENT]
+            if dlg.chk_only_diff.isChecked()
+            else results
+        )
+        if not target_results:
+            QMessageBox.information(self, "Export by Type", "Tidak ada object yang sesuai filter.")
+            return
+
+        out_dir = Path(dlg.txt_dir.text().strip() or "export")
+        exported_files = self._export_service.export_grouped_by_type(
+            base_export_dir=out_dir,
+            results=target_results,
+            fetch_source_sql=self._fetch_source_sql_for_result,
+            fetch_target_sql=self._fetch_target_sql_for_result,
+            allowed_types=dlg.selected_types(),
+            include_source=dlg.chk_include_source.isChecked(),
+            include_target=dlg.chk_include_target.isChecked(),
+            consolidate_per_type=dlg.rb_single_file_per_type.isChecked(),
+            include_env_schema_subfolders=True,
+        )
+        QMessageBox.information(
+            self,
+            "Export by Type Complete",
+            f"Berhasil mengekspor {len(exported_files)} file ke '{out_dir.resolve()}'.",
+        )
+
     def _on_save_merging(self) -> None:
         self.diff_viewer.commit_pending_manual_edits()
 
         base_dir = Path("export")
+        group_by_type = self._group_export_by_type
         items_to_save: list[tuple[str, str, str, str, str]] = []
 
         if self._merged_entries:
@@ -1004,8 +1168,8 @@ class MainWindow(QMainWindow):
             return
 
         planned_paths = [
-            base_dir / env.upper() / owner.upper() / f"{obj_name.upper()}.sql"
-            for env, owner, obj_name, _sql, _otype in items_to_save
+            self._planned_batch_path(base_dir, env, owner, obj_name, obj_type, group_by_type)
+            for env, owner, obj_name, _sql, obj_type in items_to_save
         ]
 
         if not self._confirm_overwrite_files(
@@ -1024,6 +1188,7 @@ class MainWindow(QMainWindow):
                 obj_name,
                 sql_text,
                 object_type=obj_type,
+                group_by_type=group_by_type,
             )
             count += 1
 
@@ -1066,11 +1231,33 @@ class MainWindow(QMainWindow):
     def _fetch_source_sql_for_result(self, res: CompareResult) -> str:
         if res.source_status != LookupStatus.FOUND:
             return ""
+        for m_val in self._merged_entries.values():
+            if (
+                m_val["owner"].strip().upper() == res.owner.strip().upper()
+                and m_val["source_object_name"].strip().upper() == res.excel_object_name.strip().upper()
+            ):
+                return m_val["left_sql"]
         local_left = self._local_left_sql_map.get((res.owner, res.excel_object_name))
         if local_left is not None:
             return local_left
         return self._extractor_service.get_source(
             res.source_env, res.source_db, res.owner, res.excel_object_name, res.object_type
+        )
+
+    def _fetch_target_sql_for_result(self, res: CompareResult) -> str:
+        if res.target_status != LookupStatus.FOUND or not res.matched_target_name:
+            return ""
+        for m_val in self._merged_entries.values():
+            if (
+                m_val["owner"].strip().upper() == res.owner.strip().upper()
+                and m_val["target_object_name"].strip().upper() == res.matched_target_name.strip().upper()
+            ):
+                return m_val["right_sql"]
+        local_right = self._local_right_sql_map.get((res.owner, res.matched_target_name))
+        if local_right is not None:
+            return local_right
+        return self._extractor_service.get_source(
+            res.target_env, res.target_db, res.owner, res.matched_target_name, res.object_type
         )
 
     def _on_open_source_paths(self) -> None:
@@ -1086,6 +1273,7 @@ class MainWindow(QMainWindow):
             merged_entries=self._merged_entries,
             fetch_source_sql=self._fetch_source_sql_for_result,
             export_batch_callback=self._export_service.export_batch_item,
+            default_group_by_type=self._group_export_by_type,
             parent=self,
         )
         dlg.exec()
@@ -1098,9 +1286,11 @@ class MainWindow(QMainWindow):
         if not res:
             return
 
+        group_by_type = self._group_export_by_type
+        type_seg = f"{sanitize_type_folder_name(res.object_type)}\\" if group_by_type and res.object_type else ""
         menu = QMenu(self)
         act_copy_default = menu.addAction(
-            f"Copy Source @Path (export\\{res.source_env}\\{res.owner}\\{res.excel_object_name}.sql)"
+            f"Copy Source @Path (export\\{res.source_env}\\{res.owner}\\{type_seg}{res.excel_object_name}.sql)"
         )
         act_copy_default.setEnabled(res.source_status == LookupStatus.FOUND)
 
@@ -1108,7 +1298,12 @@ class MainWindow(QMainWindow):
 
         chosen = menu.exec(self.tbl_results.viewport().mapToGlobal(pos))
         if chosen == act_copy_default:
-            lines = build_source_at_paths([res], Path("export"), use_env_schema_subfolders=True)
+            lines = build_source_at_paths(
+                [res],
+                Path("export"),
+                use_env_schema_subfolders=True,
+                use_type_subfolders=group_by_type,
+            )
             if lines and QApplication.clipboard() is not None:
                 QApplication.clipboard().setText(lines[0])
         elif chosen == act_open_dialog:
