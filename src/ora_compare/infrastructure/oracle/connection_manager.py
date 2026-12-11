@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import logging
 import threading
 from contextlib import contextmanager
@@ -17,7 +18,8 @@ logger = logging.getLogger(__name__)
 class OracleConnectionManager:
     """
     Thread-safe Oracle Connection Pool manager supporting multiple environments
-    and databases with automatic session recovery and encrypted credential lookup.
+    and databases with strict application-side READ ONLY session enforcement,
+    automatic idle session reclamation, and zero leaked sessions.
     """
 
     def __init__(self, config_repo: IConfigRepository, secret_store: ISecretStore) -> None:
@@ -25,9 +27,23 @@ class OracleConnectionManager:
         self._secret_store = secret_store
         self._pools: dict[tuple[str, str], oracledb.ConnectionPool] = {}
         self._lock = threading.RLock()
+        atexit.register(self.close_all)
 
     def _build_dsn(self, cfg: DbConnectionConfig) -> str:
         return oracledb.makedsn(cfg.host, cfg.port, service_name=cfg.service_name)
+
+    @staticmethod
+    def _enforce_read_only_session(conn: oracledb.Connection, timeout_ms: int) -> None:
+        """
+        Mengunci sesi Oracle agar hanya mengizinkan transaksi READ ONLY
+        tanpa memerlukan perubahan hak akses atau konfigurasi di server Oracle.
+        """
+        conn.autocommit = False
+        conn.call_timeout = timeout_ms
+        # Pastikan tidak ada transaksi terbuka dari pemakaian pool sebelumnya
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
 
     def _create_pool(self, cfg: DbConnectionConfig) -> oracledb.ConnectionPool:
         password = self._secret_store.get_secret(cfg.secret_ref)
@@ -41,14 +57,18 @@ class OracleConnectionManager:
                 user=cfg.username,
                 password=password,
                 dsn=dsn,
-                min=2,
-                max=8,
-                increment=2,
-                ping_interval=60,
+                min=0,
+                max=4,
+                increment=1,
+                timeout=60,
+                max_lifetime_session=1800,
+                ping_interval=30,
+                getmode=oracledb.POOL_GETMODE_TIMEDWAIT,
+                wait_timeout=10_000,
                 tcp_connect_timeout=10.0,
             )
             logger.info(
-                "Initialized Oracle pool for %s.%s (%s:%s/%s)",
+                "Initialized read-only Oracle pool for %s.%s (%s:%s/%s)",
                 cfg.env_name,
                 cfg.db_name,
                 cfg.host,
@@ -96,20 +116,32 @@ class OracleConnectionManager:
                 conn.ping()
             except oracledb.Error:
                 logger.warning("Stale Oracle session detected on %s.%s; rebuilding pool.", env_name, db_name)
-                pool.drop(conn)
+                try:
+                    pool.drop(conn)
+                except Exception:
+                    pass
+                conn = None
                 pool = self.get_pool(env_name, db_name, force_recreate=True)
                 conn = pool.acquire()
 
-            conn.call_timeout = timeout_ms
+            self._enforce_read_only_session(conn, timeout_ms)
             yield conn
         except oracledb.Error as exc:
             raise DatabaseConnectionError(f"Oracle session error ({env_name}.{db_name}): {exc}") from exc
         finally:
             if conn is not None:
                 try:
-                    pool.release(conn)
+                    # Tutup transaksi read-only agar tidak meninggalkan open transaction di V$TRANSACTION
+                    conn.rollback()
                 except Exception:
                     pass
+                try:
+                    pool.release(conn)
+                except Exception:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     def test_connection(self, cfg: DbConnectionConfig, plain_password: str) -> tuple[bool, str]:
         dsn = self._build_dsn(cfg)
@@ -120,11 +152,13 @@ class OracleConnectionManager:
                 dsn=dsn,
                 tcp_connect_timeout=10.0,
             ) as conn:
+                self._enforce_read_only_session(conn, timeout_ms=10_000)
                 with conn.cursor() as cur:
                     cur.execute("SELECT SYS_CONTEXT('USERENV', 'DB_NAME') FROM DUAL")
                     row = cur.fetchone()
                     db_name = row[0] if row and row[0] else cfg.service_name
-                    return True, f"Koneksi berhasil: {db_name} (Oracle {conn.version})"
+                conn.rollback()
+                return True, f"Koneksi berhasil (Read-Only): {db_name} (Oracle {conn.version})"
         except oracledb.DatabaseError as exc:
             return False, f"Koneksi gagal: {exc}"
         except Exception as exc:

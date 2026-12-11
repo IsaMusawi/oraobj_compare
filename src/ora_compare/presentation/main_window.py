@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import inspect
 import uuid
 from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QSettings, Qt
-from PySide6.QtGui import QKeySequence, QPalette, QShortcut
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -16,6 +18,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -65,17 +68,23 @@ from ora_compare.presentation.workers.compare_worker import BatchCompareWorker
 
 
 class ExportByTypeDialog(QDialog):
-    """Dialog konfigurasi ekspor SQL berdasarkan OBJECT_TYPE (TABLE, TYPE, FUNCTION, PROCEDURE, dll.)."""
+    """Dialog konfigurasi ekspor SQL berdasarkan OBJECT_TYPE dan pemilihan object spesifik."""
 
-    def __init__(self, available_types: list[str], parent=None) -> None:
+    def __init__(self, results: list[CompareResult], parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Export SQL by Object Type")
-        self.resize(520, 340)
+        self.resize(760, 580)
+        self.setMinimumSize(640, 480)
+
+        self._results = list(results)
         self._type_checkboxes: dict[str, QCheckBox] = {}
 
         layout = QVBoxLayout(self)
+        layout.setSpacing(10)
         form = QFormLayout()
+        form.setSpacing(8)
 
+        # 1. Direktori Tujuan
         dir_row = QHBoxLayout()
         self.txt_dir = QLineEdit(str(Path("export").resolve()))
         btn_browse = QPushButton("Browse...")
@@ -83,20 +92,23 @@ class ExportByTypeDialog(QDialog):
         dir_row.addWidget(btn_browse)
         form.addRow("Export Folder:", dir_row)
 
-        types_box = QGroupBox("Pilih Object Type yang Akan Diekspor")
-        types_lay = QHBoxLayout(types_box)
-        sorted_types = sorted(
-            available_types,
+        # 2. Pilihan Object Type
+        available_types = sorted(
+            {(r.object_type or "UNKNOWN").strip().upper() for r in self._results},
             key=lambda t: (OBJECT_TYPE_EXPORT_ORDER.get(t, 99), t),
         )
-        for obj_type in sorted_types:
+        types_box = QGroupBox("Pilih Object Type yang Akan Diekspor")
+        types_lay = QHBoxLayout(types_box)
+        for obj_type in available_types:
             chk = QCheckBox(obj_type)
             chk.setChecked(True)
+            chk.toggled.connect(self._refresh_object_visibility)
             self._type_checkboxes[obj_type] = chk
             types_lay.addWidget(chk)
         types_lay.addStretch()
         form.addRow(types_box)
 
+        # 3. Side (Source / Target)
         side_row = QHBoxLayout()
         self.chk_include_source = QCheckBox("Export Source")
         self.chk_include_source.setChecked(True)
@@ -107,6 +119,7 @@ class ExportByTypeDialog(QDialog):
         side_row.addStretch()
         form.addRow("Side:", side_row)
 
+        # 4. Format Output
         self.rb_folder_per_type = QRadioButton(
             "Folder per Type (<ENV>/<SCHEMA>/<OBJECT_TYPE>/<OBJECT>.sql)"
         )
@@ -117,25 +130,166 @@ class ExportByTypeDialog(QDialog):
         form.addRow("Format:", self.rb_folder_per_type)
         form.addRow("", self.rb_single_file_per_type)
 
+        # 5. Filter Status DIFFERENT
         self.chk_only_diff = QCheckBox("Hanya object dengan status DIFFERENT")
         self.chk_only_diff.setChecked(False)
+        self.chk_only_diff.toggled.connect(self._refresh_object_visibility)
         form.addRow("Filter:", self.chk_only_diff)
 
         layout.addLayout(form)
-        layout.addStretch()
 
+        # 6. Pemilihan Object Spesifik (Default: Tercentang Semua)
+        obj_box = QGroupBox("Pilih Object yang Akan Diekspor (Default: Tercentang Semua)")
+        obj_lay = QVBoxLayout(obj_box)
+        obj_lay.setSpacing(6)
+
+        obj_toolbar = QHBoxLayout()
+        self.txt_obj_search = QLineEdit()
+        self.txt_obj_search.setClearButtonEnabled(True)
+        self.txt_obj_search.setPlaceholderText("Cari nama object atau schema...")
+
+        self.btn_select_all = QPushButton("Select All")
+        self.btn_unselect_all = QPushButton("Unselect All")
+        self.lbl_selected_count = QLabel()
+        self.lbl_selected_count.setStyleSheet("font-weight: 600; padding: 2px 6px;")
+
+        obj_toolbar.addWidget(self.txt_obj_search, 1)
+        obj_toolbar.addWidget(self.btn_select_all)
+        obj_toolbar.addWidget(self.btn_unselect_all)
+        obj_toolbar.addWidget(self.lbl_selected_count)
+        obj_lay.addLayout(obj_toolbar)
+
+        self.tbl_objects = QTableWidget(len(self._results), 5)
+        self.tbl_objects.setHorizontalHeaderLabels(["✓", "OWNER", "OBJECT NAME", "TYPE", "STATUS"])
+        self.tbl_objects.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_objects.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_objects.verticalHeader().setVisible(False)
+
+        header = self.tbl_objects.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+
+        self._populate_object_table()
+        obj_lay.addWidget(self.tbl_objects, 1)
+        layout.addWidget(obj_box, 1)
+
+        # 7. Tombol Aksi Dialog
         btn_row = QHBoxLayout()
         btn_row.addStretch()
         btn_ok = QPushButton("Export Now")
-        btn_ok.setStyleSheet("font-weight: bold; background-color: #2563EB; color: white; padding: 5px 14px;")
+        btn_ok.setStyleSheet(
+            "font-weight: bold; background-color: #2563EB; color: white; padding: 6px 16px; border-radius: 5px;"
+        )
         btn_cancel = QPushButton("Cancel")
         btn_row.addWidget(btn_ok)
         btn_row.addWidget(btn_cancel)
         layout.addLayout(btn_row)
 
+        # Signals
         btn_browse.clicked.connect(self._on_browse)
+        self.txt_obj_search.textChanged.connect(self._refresh_object_visibility)
+        self.btn_select_all.clicked.connect(lambda: self._set_visible_checked(True))
+        self.btn_unselect_all.clicked.connect(lambda: self._set_visible_checked(False))
+        self.tbl_objects.itemChanged.connect(self._on_table_item_changed)
         btn_ok.clicked.connect(self._on_accept)
         btn_cancel.clicked.connect(self.reject)
+
+        self._refresh_object_visibility()
+
+    def _populate_object_table(self) -> None:
+        self.tbl_objects.blockSignals(True)
+        status_styles = {
+            CompareStatus.SAME: (QColor("#DCFCE7"), QColor("#065F46")),
+            CompareStatus.DIFFERENT: (QColor("#FEF3C7"), QColor("#92400E")),
+            CompareStatus.NOT_FOUND: (QColor("#FEE2E2"), QColor("#991B1B")),
+            CompareStatus.ERROR: (QColor("#FECACA"), QColor("#7F1D1D")),
+        }
+        bold_font = QFont()
+        bold_font.setBold(True)
+
+        for row_idx, res in enumerate(self._results):
+            chk_item = QTableWidgetItem()
+            chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            chk_item.setCheckState(Qt.CheckState.Checked)
+            chk_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            obj_display = (
+                f"{res.excel_object_name} -> {res.matched_target_name}"
+                if res.matched_target_name and res.matched_target_name != res.excel_object_name
+                else res.excel_object_name
+            )
+            owner_item = QTableWidgetItem(res.owner)
+            name_item = QTableWidgetItem(obj_display)
+            type_item = QTableWidgetItem((res.object_type or "UNKNOWN").strip().upper())
+            status_item = QTableWidgetItem(res.compare_status.value)
+            status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            status_item.setFont(bold_font)
+
+            if res.compare_status in status_styles:
+                bg, fg = status_styles[res.compare_status]
+                status_item.setBackground(bg)
+                status_item.setForeground(fg)
+
+            self.tbl_objects.setItem(row_idx, 0, chk_item)
+            self.tbl_objects.setItem(row_idx, 1, owner_item)
+            self.tbl_objects.setItem(row_idx, 2, name_item)
+            self.tbl_objects.setItem(row_idx, 3, type_item)
+            self.tbl_objects.setItem(row_idx, 4, status_item)
+
+        self.tbl_objects.blockSignals(False)
+
+    def _matches_active_filters(self, res: CompareResult) -> bool:
+        obj_type = (res.object_type or "UNKNOWN").strip().upper()
+        if obj_type not in self.selected_types():
+            return False
+        if self.chk_only_diff.isChecked() and res.compare_status != CompareStatus.DIFFERENT:
+            return False
+        return True
+
+    def _refresh_object_visibility(self) -> None:
+        search_txt = self.txt_obj_search.text().strip().upper()
+        for row_idx, res in enumerate(self._results):
+            visible = self._matches_active_filters(res)
+            if visible and search_txt:
+                target_name = (res.matched_target_name or "").upper()
+                if (
+                    search_txt not in res.excel_object_name.upper()
+                    and search_txt not in target_name
+                    and search_txt not in res.owner.upper()
+                ):
+                    visible = False
+            self.tbl_objects.setRowHidden(row_idx, not visible)
+        self._update_selected_counter()
+
+    def _set_visible_checked(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self.tbl_objects.blockSignals(True)
+        for row_idx in range(self.tbl_objects.rowCount()):
+            if not self.tbl_objects.isRowHidden(row_idx):
+                item = self.tbl_objects.item(row_idx, 0)
+                if item is not None:
+                    item.setCheckState(state)
+        self.tbl_objects.blockSignals(False)
+        self._update_selected_counter()
+
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() == 0:
+            self._update_selected_counter()
+
+    def _update_selected_counter(self) -> None:
+        eligible_total = 0
+        eligible_checked = 0
+        for row_idx, res in enumerate(self._results):
+            if not self._matches_active_filters(res):
+                continue
+            eligible_total += 1
+            chk_item = self.tbl_objects.item(row_idx, 0)
+            if chk_item is not None and chk_item.checkState() == Qt.CheckState.Checked:
+                eligible_checked += 1
+        self.lbl_selected_count.setText(f"Terpilih: {eligible_checked} / {eligible_total} object")
 
     def _on_browse(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select Export Directory", self.txt_dir.text())
@@ -149,10 +303,23 @@ class ExportByTypeDialog(QDialog):
         if not self.chk_include_source.isChecked() and not self.chk_include_target.isChecked():
             QMessageBox.warning(self, "Validation", "Pilih minimal Source atau Target.")
             return
+        if not self.selected_results():
+            QMessageBox.warning(self, "Validation", "Pilih minimal satu object untuk diekspor.")
+            return
         self.accept()
 
     def selected_types(self) -> set[str]:
         return {t for t, chk in self._type_checkboxes.items() if chk.isChecked()}
+
+    def selected_results(self) -> list[CompareResult]:
+        chosen: list[CompareResult] = []
+        for row_idx, res in enumerate(self._results):
+            if not self._matches_active_filters(res):
+                continue
+            chk_item = self.tbl_objects.item(row_idx, 0)
+            if chk_item is not None and chk_item.checkState() == Qt.CheckState.Checked:
+                chosen.append(res)
+        return chosen
 
 
 class MainWindow(QMainWindow):
@@ -185,9 +352,6 @@ class MainWindow(QMainWindow):
         self._export_service = export_service
 
         self._settings = QSettings("OraCompare", "OraCompareApp")
-        self._skip_batch_replace_warning: bool = self._settings.value(
-            "export/skip_batch_replace_warning", False, type=bool
-        )
         self._group_export_by_type: bool = self._settings.value(
             "export/group_by_type", False, type=bool
         )
@@ -217,65 +381,172 @@ class MainWindow(QMainWindow):
         sep.setFrameShadow(QFrame.Shadow.Sunken)
         return sep
 
+    def _apply_modern_stylesheet(self) -> None:
+        is_dark = self._is_dark_theme()
+        if is_dark:
+            self.setStyleSheet(
+                """
+                QFrame#ToolbarCard {
+                    background-color: #1E2430;
+                    border: 1px solid #2E3748;
+                    border-radius: 8px;
+                }
+                QLabel#SectionCaption {
+                    color: #94A3B8;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                QPushButton {
+                    background-color: #283142;
+                    color: #E2E8F0;
+                    border: 1px solid #3B465E;
+                    border-radius: 6px;
+                    padding: 5px 11px;
+                    font-size: 12px;
+                }
+                QPushButton:hover {
+                    background-color: #334155;
+                    border-color: #60A5FA;
+                }
+                QPushButton:pressed {
+                    background-color: #1E293B;
+                }
+                QPushButton:disabled {
+                    background-color: #1A202C;
+                    color: #64748B;
+                    border-color: #283142;
+                }
+                QComboBox, QLineEdit {
+                    background-color: #161B24;
+                    color: #F1F5F9;
+                    border: 1px solid #334155;
+                    border-radius: 6px;
+                    padding: 4px 8px;
+                    min-height: 22px;
+                }
+                QComboBox:focus, QLineEdit:focus {
+                    border-color: #3B82F6;
+                }
+                QHeaderView::section {
+                    background-color: #1E2430;
+                    color: #CBD5E1;
+                    border: none;
+                    border-bottom: 1px solid #334155;
+                    border-right: 1px solid #283142;
+                    padding: 6px 8px;
+                    font-weight: bold;
+                }
+                QProgressBar {
+                    background-color: #1E2430;
+                    border: 1px solid #334155;
+                    border-radius: 5px;
+                    text-align: center;
+                    font-size: 11px;
+                    max-height: 16px;
+                }
+                QProgressBar::chunk {
+                    background-color: #3B82F6;
+                    border-radius: 4px;
+                }
+                """
+            )
+        else:
+            self.setStyleSheet(
+                """
+                QFrame#ToolbarCard {
+                    background-color: #F8FAFC;
+                    border: 1px solid #E2E8F0;
+                    border-radius: 8px;
+                }
+                QLabel#SectionCaption {
+                    color: #64748B;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                QPushButton {
+                    background-color: #FFFFFF;
+                    color: #1E293B;
+                    border: 1px solid #CBD5E1;
+                    border-radius: 6px;
+                    padding: 5px 11px;
+                    font-size: 12px;
+                }
+                QPushButton:hover {
+                    background-color: #F1F5F9;
+                    border-color: #3B82F6;
+                }
+                QPushButton:pressed {
+                    background-color: #E2E8F0;
+                }
+                QPushButton:disabled {
+                    background-color: #F1F5F9;
+                    color: #94A3B8;
+                    border-color: #E2E8F0;
+                }
+                QComboBox, QLineEdit {
+                    background-color: #FFFFFF;
+                    color: #0F172A;
+                    border: 1px solid #CBD5E1;
+                    border-radius: 6px;
+                    padding: 4px 8px;
+                    min-height: 22px;
+                }
+                QComboBox:focus, QLineEdit:focus {
+                    border-color: #2563EB;
+                }
+                QHeaderView::section {
+                    background-color: #F1F5F9;
+                    color: #334155;
+                    border: none;
+                    border-bottom: 1px solid #CBD5E1;
+                    border-right: 1px solid #E2E8F0;
+                    padding: 6px 8px;
+                    font-weight: bold;
+                }
+                QProgressBar {
+                    background-color: #E2E8F0;
+                    border: none;
+                    border-radius: 5px;
+                    text-align: center;
+                    font-size: 11px;
+                    max-height: 16px;
+                }
+                QProgressBar::chunk {
+                    background-color: #2563EB;
+                    border-radius: 5px;
+                }
+                """
+            )
+
+    def _make_badge_label(self, text: str, bg_hex: str, fg_hex: str, border_hex: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setStyleSheet(
+            f"background-color: {bg_hex}; color: {fg_hex}; border: 1px solid {border_hex}; "
+            "border-radius: 5px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
+        )
+        return lbl
+
     def _setup_ui(self) -> None:
+        self._apply_modern_stylesheet()
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
-        main_layout.setSpacing(6)
+        main_layout.setContentsMargins(10, 8, 10, 8)
+        main_layout.setSpacing(8)
 
         is_dark = self._is_dark_theme()
         style = self.style()
 
-        group_css = (
-            """
-            QGroupBox {
-                border: 1px solid #374151;
-                border-radius: 6px;
-                margin-top: 8px;
-                padding: 6px 8px 6px 8px;
-                font-size: 11px;
-                font-weight: bold;
-                color: #9CA3AF;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                subcontrol-position: top left;
-                left: 10px;
-                padding: 0 4px;
-            }
-            """
-            if is_dark
-            else """
-            QGroupBox {
-                border: 1px solid #CBD5E1;
-                border-radius: 6px;
-                margin-top: 8px;
-                padding: 6px 8px 6px 8px;
-                font-size: 11px;
-                font-weight: bold;
-                color: #475569;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                subcontrol-position: top left;
-                left: 10px;
-                padding: 0 4px;
-            }
-            """
-        )
-
         # =====================================================================
-        # BARIS 1: GRUP INPUT, CONFIGURATION, & SCRIPTS/REPORTS
+        # BARIS 1: WORKSPACE ACTIONS (INPUT, CONFIG, EXPORT & MERGING)
         # =====================================================================
-        row1_layout = QHBoxLayout()
-        row1_layout.setSpacing(8)
+        top_card = QFrame()
+        top_card.setObjectName("ToolbarCard")
+        top_row = QHBoxLayout(top_card)
+        top_row.setContentsMargins(10, 7, 10, 7)
+        top_row.setSpacing(6)
 
-        grp_input = QGroupBox("Input && Source")
-        grp_input.setStyleSheet(group_css)
-        lay_input = QHBoxLayout(grp_input)
-        lay_input.setContentsMargins(4, 4, 4, 4)
-        lay_input.setSpacing(6)
-
+        # Input & Source
         self.btn_load_excel = QPushButton("Load Excel")
         self.btn_load_excel.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton))
         self.btn_load_excel.setToolTip("Muat daftar object Oracle dari file Excel (.xlsx) [Ctrl+O]")
@@ -288,174 +559,188 @@ class MainWindow(QMainWindow):
         self.btn_compare_local = QPushButton("Compare Local")
         self.btn_compare_local.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView))
         self.btn_compare_local.setToolTip(
-            "Bandingkan file .sql lokal (hasil export source) terhadap Target DB atau folder/file lokal lainnya"
+            "Bandingkan file .sql lokal (Source) terhadap Target DB atau folder/file lokal lainnya"
         )
 
-        lay_input.addWidget(self.btn_load_excel)
-        lay_input.addWidget(self.btn_select_sheets)
-        lay_input.addWidget(self.btn_compare_local)
-
-        grp_cfg = QGroupBox("Configuration")
-        grp_cfg.setStyleSheet(group_css)
-        lay_cfg = QHBoxLayout(grp_cfg)
-        lay_cfg.setContentsMargins(4, 4, 4, 4)
-        lay_cfg.setSpacing(6)
-
-        self.btn_conn_cfg = QPushButton("Database Connections")
+        # Configuration
+        self.btn_conn_cfg = QPushButton("Connections")
         self.btn_conn_cfg.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DriveNetIcon))
-        self.btn_conn_cfg.setToolTip("Atur koneksi database Oracle untuk environment DEV, SIT, UAT, dan PROD")
+        self.btn_conn_cfg.setToolTip("Atur koneksi database Oracle (Read-Only) untuk environment DEV, SIT, UAT, dan PROD")
 
         self.btn_prefix_cfg = QPushButton("Prefix Mapping")
         self.btn_prefix_cfg.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
         self.btn_prefix_cfg.setToolTip("Kelola aturan pemetaan suffix/prefix nama object antara Source dan Target")
 
-        lay_cfg.addWidget(self.btn_conn_cfg)
-        lay_cfg.addWidget(self.btn_prefix_cfg)
+        # Export & Merging (Save Merging hanya menyimpan sisi Source)
+        self.btn_save_merging = QPushButton("Save Merging")
+        self.btn_save_merging.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton))
+        self.btn_save_merging.setToolTip("Simpan hasil merging SQL sisi Source ke folder export/ [Ctrl+S]")
+        if is_dark:
+            self.btn_save_merging.setStyleSheet(
+                "font-weight: bold; background-color: #065F46; color: #ECFDF5; "
+                "border: 1px solid #10B981; padding: 5px 12px; border-radius: 6px;"
+            )
+        else:
+            self.btn_save_merging.setStyleSheet(
+                "font-weight: bold; background-color: #DCFCE7; color: #065F46; "
+                "border: 1px solid #16A34A; padding: 5px 12px; border-radius: 6px;"
+            )
 
-        grp_reports = QGroupBox("Scripts && Reports")
-        grp_reports.setStyleSheet(group_css)
-        lay_reports = QHBoxLayout(grp_reports)
-        lay_reports.setContentsMargins(4, 4, 4, 4)
-        lay_reports.setSpacing(6)
+        self.btn_export_by_type = QPushButton("Export by Type...")
+        self.btn_export_by_type.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_FileDialogListView))
+        self.btn_export_by_type.setToolTip(
+            "Pilih object dan OBJECT_TYPE (TABLE, TYPE, FUNCTION, PROCEDURE) yang akan diekspor"
+        )
 
         self.btn_source_paths = QPushButton("Source @Paths")
         self.btn_source_paths.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_FileLinkIcon))
         self.btn_source_paths.setToolTip("Generate, pilih checklist, dan salin daftar @path\\file.sql untuk SQL*Plus / SQLcl")
 
-        self.btn_export_diff = QPushButton("Export Compare Report")
+        self.btn_export_diff = QPushButton("Export Report")
         self.btn_export_diff.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_FileDialogInfoView))
         self.btn_export_diff.setToolTip("Ekspor hasil perbandingan object terpilih ke file Combined SQL (.sql) atau Unified Diff (.diff)")
-
-        lay_reports.addWidget(self.btn_source_paths)
-        lay_reports.addWidget(self.btn_export_diff)
-
-        row1_layout.addWidget(grp_input)
-        row1_layout.addWidget(grp_cfg)
-        row1_layout.addWidget(grp_reports)
-        row1_layout.addStretch()
-        main_layout.addLayout(row1_layout)
-
-        # =====================================================================
-        # BARIS 2: COMPARE EXECUTION & EXPORT / MERGING
-        # =====================================================================
-        row2_layout = QHBoxLayout()
-        row2_layout.setSpacing(8)
-
-        grp_exec = QGroupBox("Compare Execution")
-        grp_exec.setStyleSheet(group_css)
-        lay_exec = QHBoxLayout(grp_exec)
-        lay_exec.setContentsMargins(6, 4, 6, 4)
-        lay_exec.setSpacing(6)
-
-        self.cmb_src_env = QComboBox()
-        self.cmb_src_db = QComboBox()
-        self.cmb_tgt_env = QComboBox()
-        self.cmb_tgt_db = QComboBox()
-        self.cmb_sheet = QComboBox()
-        self.cmb_sheet.setMinimumWidth(160)
-        self.cmb_sheet.addItem("NO EXCEL LOADED")
-        self.cmb_schema = QComboBox()
-        self.cmb_schema.addItem("ALL SCHEMAS")
-
-        self.btn_run = QPushButton("Run Compare")
-        self.btn_run.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
-        self.btn_run.setToolTip("Mulai proses perbandingan batch antara Source dan Target DB [F5]")
-        self.btn_run.setStyleSheet(
-            "font-weight: bold; background-color: #2563EB; color: white; padding: 5px 12px; border-radius: 4px;"
-        )
-
-        self.btn_cancel = QPushButton("Cancel")
-        self.btn_cancel.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_MediaStop))
-        self.btn_cancel.setToolTip("Hentikan proses compare yang sedang berjalan")
-        self.btn_cancel.setEnabled(False)
-
-        lay_exec.addWidget(QLabel("Source:"))
-        lay_exec.addWidget(self.cmb_src_env)
-        lay_exec.addWidget(self.cmb_src_db)
-        lay_exec.addWidget(QLabel("→"))
-        lay_exec.addWidget(QLabel("Target:"))
-        lay_exec.addWidget(self.cmb_tgt_env)
-        lay_exec.addWidget(self.cmb_tgt_db)
-        lay_exec.addWidget(self._make_vsep())
-        lay_exec.addWidget(QLabel("Sheet:"))
-        lay_exec.addWidget(self.cmb_sheet)
-        lay_exec.addWidget(QLabel("Schema:"))
-        lay_exec.addWidget(self.cmb_schema)
-        lay_exec.addWidget(self._make_vsep())
-        lay_exec.addWidget(self.btn_run)
-        lay_exec.addWidget(self.btn_cancel)
-
-        grp_export = QGroupBox("Export && Merging")
-        grp_export.setStyleSheet(group_css)
-        lay_export = QHBoxLayout(grp_export)
-        lay_export.setContentsMargins(6, 4, 6, 4)
-        lay_export.setSpacing(6)
-
-        self.btn_save_merging = QPushButton("Save Merging")
-        self.btn_save_merging.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton))
-        self.btn_save_merging.setToolTip("Simpan hasil merging SQL ke folder export/ [Ctrl+S]")
-        if is_dark:
-            self.btn_save_merging.setStyleSheet(
-                "font-weight: bold; background-color: #065F46; color: #ECFDF5; "
-                "border: 1px solid #10B981; padding: 4px 10px; border-radius: 4px;"
-            )
-        else:
-            self.btn_save_merging.setStyleSheet(
-                "font-weight: bold; background-color: #DCFCE7; color: #065F46; "
-                "border: 1px solid #16A34A; padding: 4px 10px; border-radius: 4px;"
-            )
-
-        self.btn_export_single = QPushButton("Export Selected SQL")
-        self.btn_export_single.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_FileIcon))
-        self.btn_export_single.setToolTip("Ekspor file .sql Source & Target untuk baris object yang sedang dipilih")
-
-        self.btn_export_batch = QPushButton("Export Batch Folder")
-        self.btn_export_batch.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DirIcon))
-        self.btn_export_batch.setToolTip("Ekspor seluruh object hasil compare ke struktur folder export/")
-
-        self.btn_export_by_type = QPushButton("Export by Type...")
-        self.btn_export_by_type.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_FileDialogListView))
-        self.btn_export_by_type.setToolTip(
-            "Ekspor SQL berdasarkan OBJECT_TYPE (TABLE, TYPE, FUNCTION, PROCEDURE) ke folder atau 1 file gabungan per tipe"
-        )
 
         self.chk_group_by_type = QCheckBox("Group by Type")
         self.chk_group_by_type.setChecked(self._group_export_by_type)
         self.chk_group_by_type.setToolTip(
-            "Kelompokkan hasil Export Batch Folder & Save Merging ke subfolder <ENV>/<SCHEMA>/<OBJECT_TYPE>/"
+            "Kelompokkan hasil Save Merging ke subfolder <ENV>/<SCHEMA>/<OBJECT_TYPE>/"
         )
 
-        self.chk_confirm_batch_replace = QCheckBox("Confirm Replace")
-        self.chk_confirm_batch_replace.setChecked(not self._skip_batch_replace_warning)
-        self.chk_confirm_batch_replace.setToolTip(
-            "Tampilkan dialog konfirmasi saat 'Export Batch Folder' akan menimpa file yang sudah ada"
-        )
+        top_row.addWidget(self.btn_load_excel)
+        top_row.addWidget(self.btn_select_sheets)
+        top_row.addWidget(self.btn_compare_local)
+        top_row.addWidget(self._make_vsep())
+        top_row.addWidget(self.btn_conn_cfg)
+        top_row.addWidget(self.btn_prefix_cfg)
+        top_row.addStretch()
+        top_row.addWidget(self.btn_save_merging)
+        top_row.addWidget(self.btn_export_by_type)
+        top_row.addWidget(self.btn_source_paths)
+        top_row.addWidget(self.btn_export_diff)
+        top_row.addWidget(self.chk_group_by_type)
 
-        lay_export.addWidget(self.btn_save_merging)
-        lay_export.addWidget(self.btn_export_single)
-        lay_export.addWidget(self.btn_export_batch)
-        lay_export.addWidget(self.btn_export_by_type)
-        lay_export.addWidget(self.chk_group_by_type)
-        lay_export.addWidget(self.chk_confirm_batch_replace)
-
-        row2_layout.addWidget(grp_exec, 1)
-        row2_layout.addWidget(grp_export)
-        main_layout.addLayout(row2_layout)
+        main_layout.addWidget(top_card)
 
         # =====================================================================
-        # BARIS 3: SUMMARY & PROGRESS BAR
+        # BARIS 2: COMPARE EXECUTION PIPELINE BAR
+        # =====================================================================
+        exec_card = QFrame()
+        exec_card.setObjectName("ToolbarCard")
+        lay_exec = QHBoxLayout(exec_card)
+        lay_exec.setContentsMargins(10, 7, 10, 7)
+        lay_exec.setSpacing(8)
+
+        self.cmb_src_env = QComboBox()
+        self.cmb_src_env.setMinimumWidth(75)
+        self.cmb_src_env.setToolTip("Environment Source (objek yang berubah / akan diselaraskan)")
+        self.cmb_src_db = QComboBox()
+        self.cmb_src_db.setMinimumWidth(115)
+
+        self.cmb_tgt_env = QComboBox()
+        self.cmb_tgt_env.setMinimumWidth(75)
+        self.cmb_tgt_env.setToolTip("Environment Target (referensi read-only pembanding)")
+        self.cmb_tgt_db = QComboBox()
+        self.cmb_tgt_db.setMinimumWidth(115)
+
+        self.cmb_sheet = QComboBox()
+        self.cmb_sheet.setMinimumWidth(180)
+        self.cmb_sheet.setMaximumWidth(260)
+        self.cmb_sheet.addItem("NO EXCEL LOADED")
+
+        self.cmb_schema = QComboBox()
+        self.cmb_schema.setMinimumWidth(135)
+        self.cmb_schema.addItem("ALL SCHEMAS")
+
+        self.btn_run = QPushButton("Run Compare")
+        self.btn_run.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
+        self.btn_run.setMinimumWidth(125)
+        self.btn_run.setToolTip("Mulai proses perbandingan batch antara Source dan Target DB [F5]")
+        self.btn_run.setStyleSheet(
+            "font-weight: bold; background-color: #2563EB; color: white; "
+            "border: 1px solid #3B82F6; padding: 6px 16px; border-radius: 6px;"
+        )
+
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_MediaStop))
+        self.btn_cancel.setMinimumWidth(82)
+        self.btn_cancel.setToolTip("Hentikan proses compare yang sedang berjalan")
+        self.btn_cancel.setEnabled(False)
+
+        lbl_src = QLabel("Source:")
+        lbl_src.setObjectName("SectionCaption")
+        lbl_tgt = QLabel("Target (Ref):")
+        lbl_tgt.setObjectName("SectionCaption")
+        lbl_sh = QLabel("Sheet:")
+        lbl_sh.setObjectName("SectionCaption")
+        lbl_sc = QLabel("Schema:")
+        lbl_sc.setObjectName("SectionCaption")
+
+        lay_exec.addWidget(lbl_src)
+        lay_exec.addWidget(self.cmb_src_env)
+        lay_exec.addWidget(self.cmb_src_db)
+        lay_exec.addWidget(QLabel("→"))
+        lay_exec.addWidget(lbl_tgt)
+        lay_exec.addWidget(self.cmb_tgt_env)
+        lay_exec.addWidget(self.cmb_tgt_db)
+        lay_exec.addWidget(self._make_vsep())
+        lay_exec.addWidget(lbl_sh)
+        lay_exec.addWidget(self.cmb_sheet)
+        lay_exec.addWidget(lbl_sc)
+        lay_exec.addWidget(self.cmb_schema)
+        lay_exec.addStretch()
+        lay_exec.addWidget(self.btn_run)
+        lay_exec.addWidget(self.btn_cancel)
+
+        main_layout.addWidget(exec_card)
+
+        # =====================================================================
+        # BARIS 3: KPI SUMMARY BADGES & PROGRESS BAR
         # =====================================================================
         dash_bar = QHBoxLayout()
-        self.lbl_summary = QLabel(
-            "Total: 0 | Proc: 0 | Func: 0 | Type: 0 | Table: 0 | Found: 0 | Not Found: 0 | "
-            "Same: 0 | Diff: 0 | Error: 0 | Schemas: 0 (Compared: 0, Pending: 0)"
-        )
-        self.lbl_summary.setStyleSheet("font-weight: bold; padding: 4px;")
+        dash_bar.setSpacing(6)
+
+        if is_dark:
+            self.badge_total = self._make_badge_label(
+                "Total: 0  (Proc: 0 · Func: 0 · Type: 0 · Table: 0)", "#1E293B", "#E2E8F0", "#334155"
+            )
+            self.badge_found = self._make_badge_label(
+                "Found: 0 | Not Found: 0", "#1E293B", "#CBD5E1", "#334155"
+            )
+            self.badge_same = self._make_badge_label("Same: 0", "#064E3B", "#6EE7B7", "#059669")
+            self.badge_diff = self._make_badge_label("Diff: 0", "#78350F", "#FDE68A", "#D97706")
+            self.badge_error = self._make_badge_label("Error: 0", "#7F1D1D", "#FCA5A5", "#DC2626")
+            self.badge_schemas = self._make_badge_label(
+                "Schemas: 0 (Compared: 0, Pending: 0)", "#1E293B", "#93C5FD", "#334155"
+            )
+        else:
+            self.badge_total = self._make_badge_label(
+                "Total: 0  (Proc: 0 · Func: 0 · Type: 0 · Table: 0)", "#F1F5F9", "#0F172A", "#CBD5E1"
+            )
+            self.badge_found = self._make_badge_label(
+                "Found: 0 | Not Found: 0", "#F8FAFC", "#334155", "#CBD5E1"
+            )
+            self.badge_same = self._make_badge_label("Same: 0", "#DCFCE7", "#065F46", "#86EFAC")
+            self.badge_diff = self._make_badge_label("Diff: 0", "#FEF3C7", "#92400E", "#FCD34D")
+            self.badge_error = self._make_badge_label("Error: 0", "#FEE2E2", "#991B1B", "#FCA5A5")
+            self.badge_schemas = self._make_badge_label(
+                "Schemas: 0 (Compared: 0, Pending: 0)", "#EFF6FF", "#1E40AF", "#BFDBFE"
+            )
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
+        self.progress_bar.setMinimumWidth(160)
+        self.progress_bar.setMaximumWidth(240)
         self.lbl_eta = QLabel("ETA: --")
-        dash_bar.addWidget(self.lbl_summary, 3)
-        dash_bar.addWidget(self.progress_bar, 1)
+        self.lbl_eta.setObjectName("SectionCaption")
+
+        dash_bar.addWidget(self.badge_total)
+        dash_bar.addWidget(self.badge_found)
+        dash_bar.addWidget(self.badge_same)
+        dash_bar.addWidget(self.badge_diff)
+        dash_bar.addWidget(self.badge_error)
+        dash_bar.addWidget(self.badge_schemas)
+        dash_bar.addStretch()
+        dash_bar.addWidget(self.progress_bar)
         dash_bar.addWidget(self.lbl_eta)
         main_layout.addLayout(dash_bar)
 
@@ -472,17 +757,30 @@ class MainWindow(QMainWindow):
         right_grid_panel = QWidget()
         grid_layout = QVBoxLayout(right_grid_panel)
         grid_layout.setContentsMargins(0, 0, 0, 0)
+        grid_layout.setSpacing(6)
 
         filter_bar = QHBoxLayout()
+        filter_bar.setSpacing(6)
         self.txt_search = QLineEdit()
-        self.txt_search.setPlaceholderText("Filter object, type (PROCEDURE/FUNCTION/TYPE/TABLE), or schema...")
+        self.txt_search.setClearButtonEnabled(True)
+        self.txt_search.setPlaceholderText("Search object name or schema...")
+
+        self.cmb_type_filter = QComboBox()
+        self.cmb_type_filter.addItems(["ALL TYPES", "PROCEDURE", "FUNCTION", "TYPE", "TABLE"])
+
         self.cmb_status_filter = QComboBox()
-        self.cmb_status_filter.addItems(["ALL", "DIFFERENT", "SAME", "NOT FOUND", "N/A", "ERROR"])
+        self.cmb_status_filter.addItems(["ALL STATUS", "DIFFERENT", "SAME", "NOT FOUND", "N/A", "ERROR"])
+
         self.cmb_candidate_select = QComboBox()
-        self.cmb_candidate_select.setMinimumWidth(240)
-        filter_bar.addWidget(self.txt_search)
+        self.cmb_candidate_select.setMinimumWidth(230)
+
+        lbl_cand = QLabel("Target Candidate:")
+        lbl_cand.setObjectName("SectionCaption")
+
+        filter_bar.addWidget(self.txt_search, 1)
+        filter_bar.addWidget(self.cmb_type_filter)
         filter_bar.addWidget(self.cmb_status_filter)
-        filter_bar.addWidget(QLabel("Target Candidate:"))
+        filter_bar.addWidget(lbl_cand)
         filter_bar.addWidget(self.cmb_candidate_select)
         grid_layout.addLayout(filter_bar)
 
@@ -494,7 +792,7 @@ class MainWindow(QMainWindow):
         self.tbl_results.horizontalHeader().setStretchLastSection(True)
         grid_layout.addWidget(self.tbl_results)
         upper_splitter.addWidget(right_grid_panel)
-        upper_splitter.setSizes([320, 1100])
+        upper_splitter.setSizes([310, 1110])
 
         vertical_splitter = QSplitter(Qt.Orientation.Vertical)
         vertical_splitter.addWidget(upper_splitter)
@@ -517,17 +815,13 @@ class MainWindow(QMainWindow):
         self.btn_run.clicked.connect(self._on_run_compare)
         self.btn_cancel.clicked.connect(self._on_cancel_compare)
         self.txt_search.textChanged.connect(self._apply_grid_filter)
+        self.cmb_type_filter.currentTextChanged.connect(self._apply_grid_filter)
         self.cmb_status_filter.currentTextChanged.connect(self._apply_grid_filter)
         self.tbl_results.selectionModel().selectionChanged.connect(self._on_result_selected)
         self.cmb_candidate_select.currentTextChanged.connect(self._on_candidate_changed)
         self.diff_viewer.content_merged.connect(self._on_diff_content_merged)
-        self.btn_export_single.clicked.connect(self._on_export_single)
-        self.btn_export_batch.clicked.connect(self._on_export_batch)
         self.btn_export_by_type.clicked.connect(self._on_export_by_type)
         self.chk_group_by_type.toggled.connect(self._set_group_export_by_type)
-        self.chk_confirm_batch_replace.toggled.connect(
-            lambda checked: self._set_skip_batch_replace_warning(not checked)
-        )
         self.btn_save_merging.clicked.connect(self._on_save_merging)
         self.btn_export_diff.clicked.connect(self._on_export_compare_report)
 
@@ -542,13 +836,6 @@ class MainWindow(QMainWindow):
     def _set_group_export_by_type(self, enabled: bool) -> None:
         self._group_export_by_type = enabled
         self._settings.setValue("export/group_by_type", enabled)
-
-    def _set_skip_batch_replace_warning(self, skip: bool) -> None:
-        self._skip_batch_replace_warning = skip
-        self._settings.setValue("export/skip_batch_replace_warning", skip)
-        self.chk_confirm_batch_replace.blockSignals(True)
-        self.chk_confirm_batch_replace.setChecked(not skip)
-        self.chk_confirm_batch_replace.blockSignals(False)
 
     def _planned_batch_path(
         self,
@@ -568,8 +855,6 @@ class MainWindow(QMainWindow):
         self,
         title: str,
         target_paths: list[Path],
-        *,
-        allow_suppress_option: bool = False,
     ) -> bool:
         existing: list[Path] = []
         seen: set[Path] = set()
@@ -580,9 +865,6 @@ class MainWindow(QMainWindow):
                 existing.append(p)
 
         if not existing:
-            return True
-
-        if allow_suppress_option and self._skip_batch_replace_warning:
             return True
 
         max_preview = 15
@@ -602,20 +884,8 @@ class MainWindow(QMainWindow):
         btn_cancel = msg_box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
         msg_box.setDefaultButton(btn_cancel)
 
-        chk_dont_show: Optional[QCheckBox] = None
-        if allow_suppress_option:
-            chk_dont_show = QCheckBox("Jangan tampilkan notifikasi ini lagi (khusus Export Batch Folder)")
-            msg_box.setCheckBox(chk_dont_show)
-
         msg_box.exec()
-
-        if msg_box.clickedButton() != btn_replace:
-            return False
-
-        if allow_suppress_option and chk_dont_show is not None and chk_dont_show.isChecked():
-            self._set_skip_batch_replace_warning(True)
-
-        return True
+        return msg_box.clickedButton() == btn_replace
 
     def _reload_env_combos(self) -> None:
         envs = self._config_repo.list_environments()
@@ -631,6 +901,24 @@ class MainWindow(QMainWindow):
         combo.clear()
         for cfg in self._config_repo.get_databases_by_env(env_name):
             combo.addItem(cfg.db_name)
+
+    def _populate_sheet_combo(self, chosen_sheets: list[str]) -> None:
+        self.cmb_sheet.blockSignals(True)
+        self.cmb_sheet.clear()
+        if len(chosen_sheets) > 1:
+            summary_label = f"{len(chosen_sheets)} Sheets Selected"
+            self.cmb_sheet.addItem(summary_label, chosen_sheets)
+            self.cmb_sheet.setItemData(0, ", ".join(chosen_sheets), Qt.ItemDataRole.ToolTipRole)
+        for s in self._available_sheets:
+            self.cmb_sheet.addItem(s, [s])
+            idx = self.cmb_sheet.count() - 1
+            self.cmb_sheet.setItemData(idx, s, Qt.ItemDataRole.ToolTipRole)
+        if len(chosen_sheets) == 1:
+            idx = self.cmb_sheet.findText(chosen_sheets[0])
+            if idx >= 0:
+                self.cmb_sheet.setCurrentIndex(idx)
+        self.cmb_sheet.setToolTip(", ".join(chosen_sheets))
+        self.cmb_sheet.blockSignals(False)
 
     def _on_load_excel(self) -> None:
         file_str, _ = QFileDialog.getOpenFileName(
@@ -657,19 +945,7 @@ class MainWindow(QMainWindow):
             self._excel_path = path
             self._available_sheets = sheet_names
             self.btn_select_sheets.setEnabled(True)
-
-            self.cmb_sheet.blockSignals(True)
-            self.cmb_sheet.clear()
-            if len(chosen_sheets) > 1:
-                self.cmb_sheet.addItem(f"SELECTED ({', '.join(chosen_sheets)})", chosen_sheets)
-            for s in sheet_names:
-                self.cmb_sheet.addItem(s, [s])
-            if len(chosen_sheets) == 1:
-                idx = self.cmb_sheet.findText(chosen_sheets[0])
-                if idx >= 0:
-                    self.cmb_sheet.setCurrentIndex(idx)
-            self.cmb_sheet.blockSignals(False)
-
+            self._populate_sheet_combo(chosen_sheets)
             self._load_items_from_sheets(chosen_sheets, show_popup=True)
         except Exception as exc:
             QMessageBox.critical(self, "Excel Error", str(exc))
@@ -680,17 +956,7 @@ class MainWindow(QMainWindow):
         dlg = ExcelSheetSelectionDialog(self._available_sheets, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             chosen = dlg.selected_sheets()
-            self.cmb_sheet.blockSignals(True)
-            self.cmb_sheet.clear()
-            if len(chosen) > 1:
-                self.cmb_sheet.addItem(f"SELECTED ({', '.join(chosen)})", chosen)
-            for s in self._available_sheets:
-                self.cmb_sheet.addItem(s, [s])
-            if len(chosen) == 1:
-                idx = self.cmb_sheet.findText(chosen[0])
-                if idx >= 0:
-                    self.cmb_sheet.setCurrentIndex(idx)
-            self.cmb_sheet.blockSignals(False)
+            self._populate_sheet_combo(chosen)
             self._load_items_from_sheets(chosen, show_popup=True)
 
     def _on_sheet_combo_changed(self, index: int) -> None:
@@ -698,6 +964,7 @@ class MainWindow(QMainWindow):
             return
         sheets_data = self.cmb_sheet.itemData(index)
         if isinstance(sheets_data, list) and sheets_data:
+            self.cmb_sheet.setToolTip(", ".join(sheets_data))
             try:
                 self._load_items_from_sheets(sheets_data, show_popup=False)
             except Exception as exc:
@@ -839,7 +1106,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         pct = int((processed / total) * 100) if total > 0 else 0
         self.progress_bar.setValue(pct)
-        self.lbl_eta.setText(f"ETA: {eta_sec:.1f}s ({pct}%)")
+        self.lbl_eta.setText(f"ETA: {eta_sec:.1f}s")
 
         for row_idx in range(self.tbl_schemas.rowCount()):
             cell = self.tbl_schemas.item(row_idx, 0)
@@ -851,7 +1118,7 @@ class MainWindow(QMainWindow):
         self.btn_run.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.progress_bar.setValue(100)
-        self.lbl_eta.setText("ETA: 0.0s (100%)")
+        self.lbl_eta.setText("Done")
         self.result_model.set_results(results)
         self._update_dashboard_summary(results)
 
@@ -861,7 +1128,17 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "Compare Failed", error_msg)
 
     def _apply_grid_filter(self) -> None:
-        self.result_model.set_filter(self.txt_search.text(), self.cmb_status_filter.currentText())
+        search_txt = self.txt_search.text().strip()
+        type_val = self.cmb_type_filter.currentText()
+        status_raw = self.cmb_status_filter.currentText()
+        status_val = "ALL" if status_raw == "ALL STATUS" else status_raw
+
+        params = inspect.signature(self.result_model.set_filter).parameters
+        if len(params) >= 3:
+            self.result_model.set_filter(search_txt, status_val, type_val)  # type: ignore[call-arg]
+        else:
+            effective_search = search_txt or ("" if type_val == "ALL TYPES" else type_val)
+            self.result_model.set_filter(effective_search, status_val)
 
     def _active_target_name(self, res: CompareResult) -> str:
         selected_cand = self.cmb_candidate_select.currentText().strip()
@@ -939,8 +1216,8 @@ class MainWindow(QMainWindow):
         self._current_right_sql = tgt_sql
 
         self.diff_viewer.load_diff(
-            f"SOURCE: {res.source_env}.{res.source_db} ({res.owner}.{res.excel_object_name})",
-            f"TARGET: {res.target_env}.{res.target_db} ({res.owner}.{target_name or 'NOT FOUND'})",
+            f"SOURCE (WORKING): {res.source_env}.{res.source_db} ({res.owner}.{res.excel_object_name})",
+            f"TARGET (READ-ONLY): {res.target_env}.{res.target_db} ({res.owner}.{target_name or 'NOT FOUND'})",
             src_sql,
             tgt_sql,
         )
@@ -971,102 +1248,12 @@ class MainWindow(QMainWindow):
             compared_sch = total_sch
         pending_sch = max(total_sch - compared_sch, 0)
 
-        self.lbl_summary.setText(
-            f"Total: {total} | Proc: {proc} | Func: {func} | Type: {typ} | Table: {tbl} | "
-            f"Found: {found} | Not Found: {not_found} | Same: {same} | Diff: {diff} | Error: {err} | "
-            f"Schemas: {total_sch} (Compared: {compared_sch}, Pending: {pending_sch})"
-        )
-
-    def _on_export_single(self) -> None:
-        if not self._selected_result:
-            return
-        folder = QFileDialog.getExistingDirectory(self, "Select Export Directory")
-        if not folder:
-            return
-        res = self._selected_result
-        out_dir = Path(folder)
-        if self._group_export_by_type and (res.object_type or "").strip():
-            out_dir = out_dir / sanitize_type_folder_name(res.object_type)
-
-        if self._current_left_sql:
-            self._export_service.export_single_source(
-                out_dir,
-                res.excel_object_name,
-                res.source_env,
-                self._current_left_sql,
-                owner=res.owner,
-                object_type=res.object_type,
-            )
-        target_name = self._active_target_name(res)
-        if self._current_right_sql and target_name:
-            self._export_service.export_single_source(
-                out_dir,
-                target_name,
-                res.target_env,
-                self._current_right_sql,
-                owner=res.owner,
-                object_type=res.object_type,
-            )
-        QMessageBox.information(self, "Export Complete", f"Source SQL diekspor ke {out_dir}")
-
-    def _on_export_batch(self) -> None:
-        results = self.result_model.all_results()
-        if not results:
-            return
-        base_dir = Path("export")
-        group_by_type = self._group_export_by_type
-
-        planned_paths: list[Path] = []
-        for res in results:
-            if res.source_status == LookupStatus.FOUND:
-                planned_paths.append(
-                    self._planned_batch_path(
-                        base_dir, res.source_env, res.owner, res.excel_object_name, res.object_type, group_by_type
-                    )
-                )
-            if res.target_status == LookupStatus.FOUND and res.matched_target_name:
-                planned_paths.append(
-                    self._planned_batch_path(
-                        base_dir, res.target_env, res.owner, res.matched_target_name, res.object_type, group_by_type
-                    )
-                )
-
-        if not self._confirm_overwrite_files(
-            "Konfirmasi Replace - Export Batch Folder",
-            planned_paths,
-            allow_suppress_option=True,
-        ):
-            return
-
-        count = 0
-        for res in results:
-            if res.source_status == LookupStatus.FOUND:
-                s_sql = self._fetch_source_sql_for_result(res)
-                self._export_service.export_batch_item(
-                    base_dir,
-                    res.source_env,
-                    res.owner,
-                    res.excel_object_name,
-                    s_sql,
-                    object_type=res.object_type,
-                    group_by_type=group_by_type,
-                )
-                count += 1
-            if res.target_status == LookupStatus.FOUND and res.matched_target_name:
-                t_sql = self._fetch_target_sql_for_result(res)
-                self._export_service.export_batch_item(
-                    base_dir,
-                    res.target_env,
-                    res.owner,
-                    res.matched_target_name,
-                    t_sql,
-                    object_type=res.object_type,
-                    group_by_type=group_by_type,
-                )
-                count += 1
-        QMessageBox.information(
-            self, "Batch Export", f"Berhasil mengekspor {count} file SQL ke folder '{base_dir.resolve()}'."
-        )
+        self.badge_total.setText(f"Total: {total}  (Proc: {proc} · Func: {func} · Type: {typ} · Table: {tbl})")
+        self.badge_found.setText(f"Found: {found} | Not Found: {not_found}")
+        self.badge_same.setText(f"Same: {same}")
+        self.badge_diff.setText(f"Diff: {diff}")
+        self.badge_error.setText(f"Error: {err}")
+        self.badge_schemas.setText(f"Schemas: {total_sch} (Compared: {compared_sch}, Pending: {pending_sch})")
 
     def _on_export_by_type(self) -> None:
         results = self.result_model.all_results()
@@ -1074,18 +1261,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Validation", "Jalankan compare terlebih dahulu.")
             return
 
-        available_types = sorted({(r.object_type or "UNKNOWN").strip().upper() for r in results})
-        dlg = ExportByTypeDialog(available_types, self)
+        dlg = ExportByTypeDialog(results, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
-        target_results = (
-            [r for r in results if r.compare_status == CompareStatus.DIFFERENT]
-            if dlg.chk_only_diff.isChecked()
-            else results
-        )
+        target_results = dlg.selected_results()
         if not target_results:
-            QMessageBox.information(self, "Export by Type", "Tidak ada object yang sesuai filter.")
+            QMessageBox.information(self, "Export by Type", "Tidak ada object yang dipilih untuk diekspor.")
             return
 
         out_dir = Path(dlg.txt_dir.text().strip() or "export")
@@ -1103,7 +1285,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "Export by Type Complete",
-            f"Berhasil mengekspor {len(exported_files)} file ke '{out_dir.resolve()}'.",
+            f"Berhasil mengekspor {len(target_results)} object ({len(exported_files)} file) ke '{out_dir.resolve()}'.",
         )
 
     def _on_save_merging(self) -> None:
@@ -1113,6 +1295,7 @@ class MainWindow(QMainWindow):
         group_by_type = self._group_export_by_type
         items_to_save: list[tuple[str, str, str, str, str]] = []
 
+        # Simpan eksklusif sisi Source (Target bersifat read-only reference)
         if self._merged_entries:
             for entry in self._merged_entries.values():
                 obj_type = entry.get("object_type", "")
@@ -1123,16 +1306,6 @@ class MainWindow(QMainWindow):
                             entry["owner"],
                             entry["source_object_name"],
                             entry["left_sql"],
-                            obj_type,
-                        )
-                    )
-                if entry["right_sql"].strip() and entry["target_object_name"]:
-                    items_to_save.append(
-                        (
-                            entry["target_env"],
-                            entry["owner"],
-                            entry["target_object_name"],
-                            entry["right_sql"],
                             obj_type,
                         )
                     )
@@ -1148,23 +1321,12 @@ class MainWindow(QMainWindow):
                         res.object_type,
                     )
                 )
-            target_name = self._active_target_name(res)
-            if self._current_right_sql.strip() and target_name:
-                items_to_save.append(
-                    (
-                        res.target_env,
-                        res.owner,
-                        target_name,
-                        self._current_right_sql,
-                        res.object_type,
-                    )
-                )
         else:
             QMessageBox.warning(self, "Validation", "Pilih atau lakukan merge pada object terlebih dahulu.")
             return
 
         if not items_to_save:
-            QMessageBox.warning(self, "Validation", "Tidak ada konten SQL untuk disimpan.")
+            QMessageBox.warning(self, "Validation", "Tidak ada konten SQL Source untuk disimpan.")
             return
 
         planned_paths = [
@@ -1175,7 +1337,6 @@ class MainWindow(QMainWindow):
         if not self._confirm_overwrite_files(
             "Konfirmasi Replace - Save Merging",
             planned_paths,
-            allow_suppress_option=False,
         ):
             return
 
@@ -1195,7 +1356,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "Save Merging",
-            f"Berhasil menyimpan {count} file SQL hasil merging ke folder '{base_dir.resolve()}'.",
+            f"Berhasil menyimpan {count} file SQL Source hasil merging ke folder '{base_dir.resolve()}'.",
         )
 
     def _on_export_compare_report(self) -> None:

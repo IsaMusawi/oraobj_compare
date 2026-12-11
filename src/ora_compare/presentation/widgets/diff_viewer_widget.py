@@ -43,21 +43,25 @@ _EMPTY_PAD_LINE_RE = re.compile(r"^\s+\|\s?$")
 @dataclass
 class _GutterHitTarget:
     rect: QRect
-    action_type: str  # "LINE_L2R" | "LINE_R2L" | "BLOCK_MENU"
+    action_type: str  # "LINE_R2L" | "BLOCK_MENU"
     doc_row_idx: int
     hunk_idx: int
     tooltip: str
 
 
 class DiffPlainTextEdit(QPlainTextEdit):
-    """QPlainTextEdit dengan copy SQL bersih serta context menu Git Merge per-line & per-block."""
+    """QPlainTextEdit dengan copy SQL bersih serta context menu merge satu arah (Target → Source)."""
 
-    merge_line_requested = Signal(str)  # "L2R" | "R2L" | "BOTH"
-    merge_block_requested = Signal(str)  # "L2R" | "R2L" | "BOTH"
+    merge_line_requested = Signal(str)  # "R2L" | "BOTH_LF" | "BOTH_RF"
+    merge_block_requested = Signal(str)  # "R2L" | "BOTH_LF" | "BOTH_RF"
 
     def __init__(self, side_label: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._side_label = side_label
+        self._merge_actions_enabled = True
+
+    def set_merge_actions_enabled(self, enabled: bool) -> None:
+        self._merge_actions_enabled = enabled
 
     @staticmethod
     def strip_gutter_prefix(line: str) -> str:
@@ -132,33 +136,34 @@ class DiffPlainTextEdit(QPlainTextEdit):
         has_sel = self.textCursor().hasSelection()
         scope_label = "Selected Lines" if has_sel else "Current Line"
 
-        act_l2r_line = QAction(f"Git Merge ({scope_label}): Left → Right", self)
-        act_l2r_line.triggered.connect(lambda: self.merge_line_requested.emit("L2R"))
-        menu.addAction(act_l2r_line)
+        if self._merge_actions_enabled:
+            act_r2l_line = QAction(f"Merge ({scope_label}): Target → Source", self)
+            act_r2l_line.triggered.connect(lambda: self.merge_line_requested.emit("R2L"))
+            menu.addAction(act_r2l_line)
 
-        act_r2l_line = QAction(f"Git Merge ({scope_label}): Right → Left", self)
-        act_r2l_line.triggered.connect(lambda: self.merge_line_requested.emit("R2L"))
-        menu.addAction(act_r2l_line)
+            act_both_line_lf = QAction(f"Merge ({scope_label}): Add Both to Source (Source + Target)", self)
+            act_both_line_lf.triggered.connect(lambda: self.merge_line_requested.emit("BOTH_LF"))
+            menu.addAction(act_both_line_lf)
 
-        act_both_line = QAction(f"Git Merge ({scope_label}): Add Both to Right (+)", self)
-        act_both_line.triggered.connect(lambda: self.merge_line_requested.emit("BOTH"))
-        menu.addAction(act_both_line)
+            act_both_line_rf = QAction(f"Merge ({scope_label}): Add Both to Source (Target + Source)", self)
+            act_both_line_rf.triggered.connect(lambda: self.merge_line_requested.emit("BOTH_RF"))
+            menu.addAction(act_both_line_rf)
 
-        menu.addSeparator()
+            menu.addSeparator()
 
-        act_l2r_blk = QAction("Git Merge (Entire Block): Left → Right", self)
-        act_l2r_blk.triggered.connect(lambda: self.merge_block_requested.emit("L2R"))
-        menu.addAction(act_l2r_blk)
+            act_r2l_blk = QAction("Merge (Entire Block): Target → Source", self)
+            act_r2l_blk.triggered.connect(lambda: self.merge_block_requested.emit("R2L"))
+            menu.addAction(act_r2l_blk)
 
-        act_r2l_blk = QAction("Git Merge (Entire Block): Right → Left", self)
-        act_r2l_blk.triggered.connect(lambda: self.merge_block_requested.emit("R2L"))
-        menu.addAction(act_r2l_blk)
+            act_both_blk_lf = QAction("Merge (Entire Block): Add Both to Source (Source + Target)", self)
+            act_both_blk_lf.triggered.connect(lambda: self.merge_block_requested.emit("BOTH_LF"))
+            menu.addAction(act_both_blk_lf)
 
-        act_both_blk = QAction("Git Merge (Entire Block): Add Both to Right (+)", self)
-        act_both_blk.triggered.connect(lambda: self.merge_block_requested.emit("BOTH"))
-        menu.addAction(act_both_blk)
+            act_both_blk_rf = QAction("Merge (Entire Block): Add Both to Source (Target + Source)", self)
+            act_both_blk_rf.triggered.connect(lambda: self.merge_block_requested.emit("BOTH_RF"))
+            menu.addAction(act_both_blk_rf)
 
-        menu.addSeparator()
+            menu.addSeparator()
 
         act_copy_clean = QAction("Copy Selected SQL (Clean)", self)
         act_copy_clean.setShortcut(QKeySequence.StandardKey.Copy)
@@ -187,12 +192,12 @@ class DiffPlainTextEdit(QPlainTextEdit):
 
 class GitMergeGutter(QWidget):
     """
-    Gutter tengah interaktif bergaya VS Code Git Merge:
-    - Tombol `→` dan `←` pada setiap baris diff untuk merge per-line
-    - Badge `[B#]` pada awal setiap blok untuk merge / add-both per-block
+    Gutter tengah interaktif untuk merge satu arah (Target → Source):
+    - Badge `[B#]` pada awal setiap blok untuk mengambil blok atau menggabungkan keduanya ke Source
+    - Tombol `←` pada setiap baris diff untuk mengambil baris dari Target ke Source
     """
 
-    line_merge_clicked = Signal(str, int)  # ("L2R" | "R2L", doc_row_idx)
+    line_merge_clicked = Signal(str, int)  # ("R2L", doc_row_idx)
     block_menu_clicked = Signal(int, QPoint)  # (hunk_idx, global_pos)
 
     def __init__(self, left_edit: QPlainTextEdit, right_edit: QPlainTextEdit) -> None:
@@ -207,11 +212,15 @@ class GitMergeGutter(QWidget):
         self._hovered_target: Optional[_GutterHitTarget] = None
         self._interactive = True
 
-        self.setFixedWidth(68)
+        self.setFixedWidth(64)
         self.setMouseTracking(True)
 
     def set_interactive(self, enabled: bool) -> None:
         self._interactive = enabled
+        if not enabled:
+            self._hovered_target = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.setToolTip("")
         self.update()
 
     def set_diff_state(
@@ -284,45 +293,32 @@ class GitMergeGutter(QWidget):
                         btn_y = top + 1
                         btn_h = max(12, block_height - 2)
 
-                        # 1. Tombol Per-Line Left -> Right (`→`)
-                        r_l2r = QRect(4, btn_y, 18, btn_h)
-                        self._hit_targets.append(
-                            _GutterHitTarget(
-                                rect=r_l2r,
-                                action_type="LINE_L2R",
-                                doc_row_idx=doc_idx,
-                                hunk_idx=hunk_idx,
-                                tooltip="Samakan/tambah 1 baris ini: Left → Right",
-                            )
-                        )
-                        self._draw_gutter_button(painter, r_l2r, "→", "#93C5FD")
-
-                        # 2. Badge Blok (`B1`, `B2`, ...) pada baris pertama blok
+                        # 1. Badge Blok (`B1`, `B2`, ...) pada baris pertama blok
                         hunk = self._hunk_by_start_doc_row.get(doc_idx)
                         if hunk is not None:
-                            r_blk = QRect(23, btn_y, 22, btn_h)
+                            r_blk = QRect(6, btn_y, 26, btn_h)
                             self._hit_targets.append(
                                 _GutterHitTarget(
                                     rect=r_blk,
                                     action_type="BLOCK_MENU",
                                     doc_row_idx=doc_idx,
                                     hunk_idx=hunk.hunk_index,
-                                    tooltip=f"Aksi Blok #{hunk.hunk_index + 1} ({hunk.header})",
+                                    tooltip=f"Aksi Blok #{hunk.hunk_index + 1} ke Source ({hunk.header})",
                                 )
                             )
                             self._draw_gutter_button(
                                 painter, r_blk, f"B{hunk.hunk_index + 1}", "#FDE68A", bg="#374151"
                             )
 
-                        # 3. Tombol Per-Line Right -> Left (`←`)
-                        r_r2l = QRect(w - 22, btn_y, 18, btn_h)
+                        # 2. Tombol Per-Line Target -> Source (`←`)
+                        r_r2l = QRect(w - 28, btn_y, 22, btn_h)
                         self._hit_targets.append(
                             _GutterHitTarget(
                                 rect=r_r2l,
                                 action_type="LINE_R2L",
                                 doc_row_idx=doc_idx,
                                 hunk_idx=hunk_idx,
-                                tooltip="Samakan/tambah 1 baris ini: Right → Left",
+                                tooltip="Ambil 1 baris ini dari Target ke Source (Target → Source)",
                             )
                         )
                         self._draw_gutter_button(painter, r_r2l, "←", "#6EE7B7")
@@ -352,6 +348,10 @@ class GitMergeGutter(QWidget):
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if not self._interactive:
+            super().mouseMoveEvent(event)
+            return
+
         pos = event.position().toPoint()
         found: Optional[_GutterHitTarget] = None
         for target in self._hit_targets:
@@ -382,9 +382,7 @@ class GitMergeGutter(QWidget):
             pos = event.position().toPoint()
             for target in self._hit_targets:
                 if target.rect.contains(pos):
-                    if target.action_type == "LINE_L2R":
-                        self.line_merge_clicked.emit("L2R", target.doc_row_idx)
-                    elif target.action_type == "LINE_R2L":
+                    if target.action_type == "LINE_R2L":
                         self.line_merge_clicked.emit("R2L", target.doc_row_idx)
                     elif target.action_type == "BLOCK_MENU":
                         self.block_menu_clicked.emit(target.hunk_idx, event.globalPosition().toPoint())
@@ -393,7 +391,7 @@ class GitMergeGutter(QWidget):
 
 
 class SideBySideDiffViewer(QWidget):
-    """VS Code Git Diff / Merge inspired side-by-side PL/SQL diff and merge widget."""
+    """Side-by-side PL/SQL diff and one-way merge widget (Target Read-Only → Source Working)."""
 
     content_merged = Signal(str, str)
 
@@ -417,7 +415,11 @@ class SideBySideDiffViewer(QWidget):
         self._syncing_scroll = False
         self._last_focused_editor: Optional[DiffPlainTextEdit] = None
 
-        # Undo / Redo stack untuk proses Git Merge
+        # State khusus Manual Edit Source
+        self._is_manual_editing: bool = False
+        self._manual_edit_backup_sql: Optional[str] = None
+
+        # Undo / Redo stack untuk perubahan pada Source
         self._undo_stack: list[tuple[str, str]] = []
         self._redo_stack: list[tuple[str, str]] = []
 
@@ -427,53 +429,70 @@ class SideBySideDiffViewer(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        # Toolbar utama Git Diff & Merge
+        # Toolbar utama Git Diff & One-Way Merge (Target -> Source)
         toolbar = QHBoxLayout()
         self.btn_prev = QPushButton("◀ Prev Block")
         self.btn_next = QPushButton("Next Block ▶")
         self.chk_only_diff = QCheckBox("Only Diffs")
         self.chk_ignore_ws = QCheckBox("Ignore Whitespace (-w)")
 
-        # Aksi Per-Block (atau Range Terpilih)
-        self.btn_block_l2r = QPushButton("Accept Block →")
-        self.btn_block_l2r.setToolTip("Samakan seluruh blok aktif (atau baris terpilih) dari Left ke Right")
-        self.btn_block_r2l = QPushButton("← Accept Block")
-        self.btn_block_r2l.setToolTip("Samakan seluruh blok aktif (atau baris terpilih) dari Right ke Left")
+        # Aksi Per-Block (atau Range Terpilih) -> hanya ke Source
+        self.btn_block_r2l = QPushButton("← Accept Target Block")
+        self.btn_block_r2l.setToolTip(
+            "Ambil seluruh blok aktif (atau baris terpilih) dari Target (Read-Only) ke Source"
+        )
 
         self.btn_accept_both = QToolButton()
-        self.btn_accept_both.setText("Accept Both (+)")
-        self.btn_accept_both.setToolTip("Tambahkan kedua perubahan (Left + Right) tanpa saling menimpa")
+        self.btn_accept_both.setText("Accept Both (+) → Source")
+        self.btn_accept_both.setToolTip(
+            "Gabungkan kedua perubahan (Source + Target) ke dalam Source tanpa mengubah Target"
+        )
         self.btn_accept_both.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         both_menu = QMenu(self.btn_accept_both)
-        act_both_r_lf = both_menu.addAction("Add Both to Right (Left + Right)")
-        act_both_r_rf = both_menu.addAction("Add Both to Right (Right + Left)")
-        both_menu.addSeparator()
-        act_both_l_lf = both_menu.addAction("Add Both to Left (Left + Right)")
-        act_both_l_rf = both_menu.addAction("Add Both to Left (Right + Left)")
+        act_both_l_lf = both_menu.addAction("Add Both to Source (Source + Target)")
+        act_both_l_rf = both_menu.addAction("Add Both to Source (Target + Source)")
         self.btn_accept_both.setMenu(both_menu)
 
-        # Aksi Per-Line
-        self.btn_line_l2r = QPushButton("Line →")
-        self.btn_line_l2r.setToolTip("Samakan/tambah 1 baris pada posisi kursor: Left → Right")
-        self.btn_line_r2l = QPushButton("← Line")
-        self.btn_line_r2l.setToolTip("Samakan/tambah 1 baris pada posisi kursor: Right → Left")
+        # Aksi Per-Line -> hanya ke Source
+        self.btn_line_r2l = QPushButton("← Accept Target Line")
+        self.btn_line_r2l.setToolTip(
+            "Ambil 1 baris pada posisi kursor dari Target (Read-Only) ke Source"
+        )
 
-        # Undo / Redo & Copy / Manual Edit
+        # Undo / Redo & Copy / Manual Edit (khusus Source)
         self.btn_undo = QPushButton("Undo")
         self.btn_undo.setEnabled(False)
-        self.btn_undo.setToolTip("Batalkan langkah merge terakhir (Ctrl+Z)")
+        self.btn_undo.setToolTip("Batalkan langkah merge terakhir pada Source (Ctrl+Z)")
         self.btn_redo = QPushButton("Redo")
         self.btn_redo.setEnabled(False)
-        self.btn_redo.setToolTip("Ulangi langkah merge (Ctrl+Y)")
+        self.btn_redo.setToolTip("Ulangi langkah merge pada Source (Ctrl+Y)")
 
         self.btn_copy_selected = QPushButton("Copy Selected")
         self.btn_copy_selected.setToolTip("Copy teks SQL yang diblok ke clipboard tanpa nomor baris (Ctrl+C)")
 
-        self.btn_manual_edit = QPushButton("Manual Edit")
+        self.btn_manual_edit = QPushButton("Manual Edit Source")
         self.btn_manual_edit.setCheckable(True)
-        self.btn_manual_edit.setToolTip("Aktifkan mode edit bebas untuk merge/copy-paste manual")
+        self.btn_manual_edit.setToolTip(
+            "Masuk ke mode edit manual pada panel Source (panel Target tetap terkunci Read-Only)"
+        )
+
         self.btn_recompare = QPushButton("Apply & Re-Compare")
+        self.btn_recompare.setToolTip("Terapkan perubahan manual edit pada Source dan bandingkan ulang")
+        self.btn_recompare.setStyleSheet(
+            "font-weight: bold; background-color: #16A34A; color: #FFFFFF; "
+            "border: 1px solid #15803D; padding: 4px 10px; border-radius: 4px;"
+        )
         self.btn_recompare.setVisible(False)
+
+        self.btn_cancel_manual_edit = QPushButton("Cancel Manual Edit")
+        self.btn_cancel_manual_edit.setToolTip(
+            "Batalkan manual edit dan kembalikan isi Source ke kondisi sebelum edit"
+        )
+        self.btn_cancel_manual_edit.setStyleSheet(
+            "font-weight: bold; background-color: #FEE2E2; color: #991B1B; "
+            "border: 1px solid #EF4444; padding: 4px 10px; border-radius: 4px;"
+        )
+        self.btn_cancel_manual_edit.setVisible(False)
 
         self.lbl_hunk_status = QLabel("Block: 0 / 0")
         self.lbl_hunk_status.setStyleSheet("font-weight: bold;")
@@ -487,12 +506,10 @@ class SideBySideDiffViewer(QWidget):
             toolbar.addWidget(w)
 
         toolbar.addSpacing(8)
-        toolbar.addWidget(self.btn_block_l2r)
         toolbar.addWidget(self.btn_block_r2l)
         toolbar.addWidget(self.btn_accept_both)
 
         toolbar.addSpacing(8)
-        toolbar.addWidget(self.btn_line_l2r)
         toolbar.addWidget(self.btn_line_r2l)
 
         toolbar.addSpacing(8)
@@ -501,17 +518,22 @@ class SideBySideDiffViewer(QWidget):
         toolbar.addWidget(self.btn_copy_selected)
         toolbar.addWidget(self.btn_manual_edit)
         toolbar.addWidget(self.btn_recompare)
+        toolbar.addWidget(self.btn_cancel_manual_edit)
         toolbar.addStretch()
         toolbar.addWidget(self.lbl_hunk_status)
         layout.addLayout(toolbar)
 
         header_bar = QHBoxLayout()
-        self.lbl_left_header = QLabel("SOURCE")
-        self.lbl_left_header.setStyleSheet("font-weight: bold; padding: 4px; background: #E5E7EB; color: #111827;")
-        self.lbl_right_header = QLabel("TARGET")
-        self.lbl_right_header.setStyleSheet("font-weight: bold; padding: 4px; background: #E5E7EB; color: #111827;")
+        self.lbl_left_header = QLabel("SOURCE (WORKING)")
+        self.lbl_left_header.setStyleSheet(
+            "font-weight: bold; padding: 4px 6px; background: #DBEAFE; color: #1E3A8A; border-radius: 3px;"
+        )
+        self.lbl_right_header = QLabel("TARGET (READ-ONLY REFERENCE)")
+        self.lbl_right_header.setStyleSheet(
+            "font-weight: bold; padding: 4px 6px; background: #E5E7EB; color: #374151; border-radius: 3px;"
+        )
         header_bar.addWidget(self.lbl_left_header, 1)
-        header_bar.addSpacing(68)
+        header_bar.addSpacing(64)
         header_bar.addWidget(self.lbl_right_header, 1)
         layout.addLayout(header_bar)
 
@@ -546,16 +568,9 @@ class SideBySideDiffViewer(QWidget):
         self.chk_only_diff.toggled.connect(self._render_document)
         self.chk_ignore_ws.toggled.connect(self._recompute_current_doc)
 
-        self.btn_block_l2r.clicked.connect(lambda: self._merge_active_block_or_selection("L2R"))
         self.btn_block_r2l.clicked.connect(lambda: self._merge_active_block_or_selection("R2L"))
         self.btn_accept_both.clicked.connect(
-            lambda: self._merge_active_block_or_selection("BOTH", target_side="RIGHT", order="LEFT_FIRST")
-        )
-        act_both_r_lf.triggered.connect(
-            lambda: self._merge_active_block_or_selection("BOTH", target_side="RIGHT", order="LEFT_FIRST")
-        )
-        act_both_r_rf.triggered.connect(
-            lambda: self._merge_active_block_or_selection("BOTH", target_side="RIGHT", order="RIGHT_FIRST")
+            lambda: self._merge_active_block_or_selection("BOTH", target_side="LEFT", order="LEFT_FIRST")
         )
         act_both_l_lf.triggered.connect(
             lambda: self._merge_active_block_or_selection("BOTH", target_side="LEFT", order="LEFT_FIRST")
@@ -564,14 +579,14 @@ class SideBySideDiffViewer(QWidget):
             lambda: self._merge_active_block_or_selection("BOTH", target_side="LEFT", order="RIGHT_FIRST")
         )
 
-        self.btn_line_l2r.clicked.connect(lambda: self._merge_cursor_line_or_selection("L2R"))
         self.btn_line_r2l.clicked.connect(lambda: self._merge_cursor_line_or_selection("R2L"))
 
         self.btn_undo.clicked.connect(self._undo_merge)
         self.btn_redo.clicked.connect(self._redo_merge)
         self.btn_copy_selected.clicked.connect(self._handle_copy_selected_to_clipboard)
-        self.btn_manual_edit.toggled.connect(self._toggle_manual_edit_mode)
+        self.btn_manual_edit.clicked.connect(self._enter_manual_edit_mode)
         self.btn_recompare.clicked.connect(self._apply_manual_edits)
+        self.btn_cancel_manual_edit.clicked.connect(self._cancel_manual_edits)
 
         # Sinyal dari Gutter & Context Menu
         self.gutter.line_merge_clicked.connect(self._on_gutter_line_merge)
@@ -603,7 +618,7 @@ class SideBySideDiffViewer(QWidget):
         return self._last_focused_editor or self.left_editor
 
     def keyPressEvent(self, event) -> None:  # type: ignore[override]
-        if not self.btn_manual_edit.isChecked():
+        if not self._is_manual_editing:
             if event.matches(QKeySequence.StandardKey.Undo):
                 self._undo_merge()
                 return
@@ -621,11 +636,9 @@ class SideBySideDiffViewer(QWidget):
         *,
         preserve_history: bool = False,
     ) -> None:
-        if self.btn_manual_edit.isChecked():
-            self.btn_manual_edit.blockSignals(True)
-            self.btn_manual_edit.setChecked(False)
-            self.btn_manual_edit.blockSignals(False)
-            self._set_editors_editable(False)
+        self._manual_edit_backup_sql = None
+        if self._is_manual_editing:
+            self._set_manual_edit_state(False)
 
         if not preserve_history:
             self._undo_stack.clear()
@@ -694,6 +707,8 @@ class SideBySideDiffViewer(QWidget):
 
         self.left_editor.setPlainText("\n".join(left_lines))
         self.right_editor.setPlainText("\n".join(right_lines))
+        # Pastikan panel Target selalu read-only
+        self.right_editor.setReadOnly(True)
         self.gutter.set_diff_state(rows, row_to_doc_idx, self._hunks)
 
         self._apply_highlights(rows)
@@ -800,16 +815,18 @@ class SideBySideDiffViewer(QWidget):
         self._update_hunk_label()
 
     # -------------------------------------------------------------------------
-    # Git Merge Operations (Per-Line, Per-Block, Per-Selection, Accept Both)
+    # One-Way Merge Operations (Target Read-Only → Source Working)
     # -------------------------------------------------------------------------
 
-    def _commit_merge_result(self, new_source_sql: str, new_target_sql: str) -> None:
+    def _commit_source_merge_result(self, new_source_sql: str) -> None:
         if not self._doc:
             return
-        if new_source_sql == self._doc.source_sql and new_target_sql == self._doc.target_sql:
+        immutable_target_sql = self._doc.target_sql
+        if new_source_sql == self._doc.source_sql:
+            self._render_document()
             return
 
-        self._undo_stack.append((self._doc.source_sql, self._doc.target_sql))
+        self._undo_stack.append((self._doc.source_sql, immutable_target_sql))
         self._redo_stack.clear()
         self._update_undo_redo_buttons()
 
@@ -817,46 +834,48 @@ class SideBySideDiffViewer(QWidget):
             self.lbl_left_header.text(),
             self.lbl_right_header.text(),
             new_source_sql,
-            new_target_sql,
+            immutable_target_sql,
             preserve_history=True,
         )
-        self.content_merged.emit(new_source_sql, new_target_sql)
+        self.content_merged.emit(new_source_sql, immutable_target_sql)
 
     def _undo_merge(self) -> None:
-        if not self._doc or not self._undo_stack:
+        if not self._doc or not self._undo_stack or self._is_manual_editing:
             return
-        self._redo_stack.append((self._doc.source_sql, self._doc.target_sql))
-        prev_src, prev_tgt = self._undo_stack.pop()
+        immutable_target_sql = self._doc.target_sql
+        self._redo_stack.append((self._doc.source_sql, immutable_target_sql))
+        prev_src, _ = self._undo_stack.pop()
         self._update_undo_redo_buttons()
 
         self.load_diff(
             self.lbl_left_header.text(),
             self.lbl_right_header.text(),
             prev_src,
-            prev_tgt,
+            immutable_target_sql,
             preserve_history=True,
         )
-        self.content_merged.emit(prev_src, prev_tgt)
+        self.content_merged.emit(prev_src, immutable_target_sql)
 
     def _redo_merge(self) -> None:
-        if not self._doc or not self._redo_stack:
+        if not self._doc or not self._redo_stack or self._is_manual_editing:
             return
-        self._undo_stack.append((self._doc.source_sql, self._doc.target_sql))
-        next_src, next_tgt = self._redo_stack.pop()
+        immutable_target_sql = self._doc.target_sql
+        self._undo_stack.append((self._doc.source_sql, immutable_target_sql))
+        next_src, _ = self._redo_stack.pop()
         self._update_undo_redo_buttons()
 
         self.load_diff(
             self.lbl_left_header.text(),
             self.lbl_right_header.text(),
             next_src,
-            next_tgt,
+            immutable_target_sql,
             preserve_history=True,
         )
-        self.content_merged.emit(next_src, next_tgt)
+        self.content_merged.emit(next_src, immutable_target_sql)
 
     def _update_undo_redo_buttons(self) -> None:
-        self.btn_undo.setEnabled(bool(self._undo_stack))
-        self.btn_redo.setEnabled(bool(self._redo_stack))
+        self.btn_undo.setEnabled(not self._is_manual_editing and bool(self._undo_stack))
+        self.btn_redo.setEnabled(not self._is_manual_editing and bool(self._redo_stack))
 
     def _get_selected_doc_row_range(self) -> Optional[tuple[int, int]]:
         for editor in (self._active_editor(), self.left_editor, self.right_editor):
@@ -896,68 +915,56 @@ class SideBySideDiffViewer(QWidget):
         return self._hunks[0] if self._hunks else None
 
     def _on_gutter_line_merge(self, direction: str, doc_row_idx: int) -> None:
-        if not self._doc:
+        if not self._doc or self._is_manual_editing or direction != "R2L":
             return
-        if direction == "L2R":
-            new_tgt = self._git_merge.apply_rows_left_to_right(self._doc, {doc_row_idx})
-            self._commit_merge_result(self._doc.source_sql, new_tgt)
-        elif direction == "R2L":
-            new_src = self._git_merge.apply_rows_right_to_left(self._doc, {doc_row_idx})
-            self._commit_merge_result(new_src, self._doc.target_sql)
+        new_src = self._git_merge.apply_rows_right_to_left(self._doc, {doc_row_idx})
+        self._commit_source_merge_result(new_src)
 
     def _on_gutter_block_menu(self, hunk_idx: int, global_pos: QPoint) -> None:
-        if not self._doc or not (0 <= hunk_idx < len(self._hunks)):
+        if not self._doc or self._is_manual_editing or not (0 <= hunk_idx < len(self._hunks)):
             return
         hunk = self._hunks[hunk_idx]
         menu = QMenu(self)
 
-        act_l2r = menu.addAction(f"Blok #{hunk_idx + 1}: Samakan Left → Right")
-        act_r2l = menu.addAction(f"Blok #{hunk_idx + 1}: Samakan Right → Left")
+        act_r2l = menu.addAction(f"Blok #{hunk_idx + 1}: Ambil dari Target → Source")
         menu.addSeparator()
-        act_both_r = menu.addAction(f"Blok #{hunk_idx + 1}: Tambah Keduanya ke Right (Left + Right)")
-        act_both_l = menu.addAction(f"Blok #{hunk_idx + 1}: Tambah Keduanya ke Left (Left + Right)")
+        act_both_l_lf = menu.addAction(f"Blok #{hunk_idx + 1}: Tambah Keduanya ke Source (Source + Target)")
+        act_both_l_rf = menu.addAction(f"Blok #{hunk_idx + 1}: Tambah Keduanya ke Source (Target + Source)")
 
         chosen = menu.exec(global_pos)
-        if chosen == act_l2r:
-            self._apply_hunk_merge(hunk, "L2R")
-        elif chosen == act_r2l:
+        if chosen == act_r2l:
             self._apply_hunk_merge(hunk, "R2L")
-        elif chosen == act_both_r:
-            self._apply_hunk_merge(hunk, "BOTH", target_side="RIGHT", order="LEFT_FIRST")
-        elif chosen == act_both_l:
+        elif chosen == act_both_l_lf:
             self._apply_hunk_merge(hunk, "BOTH", target_side="LEFT", order="LEFT_FIRST")
+        elif chosen == act_both_l_rf:
+            self._apply_hunk_merge(hunk, "BOTH", target_side="LEFT", order="RIGHT_FIRST")
 
     def _apply_hunk_merge(
         self,
         hunk: GitDiffHunk,
         direction: str,
-        target_side: str = "RIGHT",
+        target_side: str = "LEFT",
         order: str = "LEFT_FIRST",
     ) -> None:
-        if not self._doc:
+        if not self._doc or self._is_manual_editing:
             return
         row_set = set(range(hunk.start_row, hunk.end_row + 1))
-        if direction == "L2R":
-            new_tgt = self._git_merge.apply_rows_left_to_right(self._doc, row_set)
-            self._commit_merge_result(self._doc.source_sql, new_tgt)
-        elif direction == "R2L":
+        if direction == "R2L":
             new_src = self._git_merge.apply_rows_right_to_left(self._doc, row_set)
-            self._commit_merge_result(new_src, self._doc.target_sql)
-        elif direction == "BOTH":
-            merged = self._git_merge.append_both_rows(
+            self._commit_source_merge_result(new_src)
+        elif direction in ("BOTH", "BOTH_LF", "BOTH_RF"):
+            effective_order = "RIGHT_FIRST" if direction == "BOTH_RF" else order
+            merged_src = self._git_merge.append_both_rows(
                 self._doc,
                 hunk.start_row,
                 hunk.end_row,
-                target_side=target_side,  # type: ignore[arg-type]
-                order=order,  # type: ignore[arg-type]
+                target_side="LEFT",  # Selalu simpan ke Source
+                order=effective_order,  # type: ignore[arg-type]
             )
-            if target_side == "RIGHT":
-                self._commit_merge_result(self._doc.source_sql, merged)
-            else:
-                self._commit_merge_result(merged, self._doc.target_sql)
+            self._commit_source_merge_result(merged_src)
 
     def _merge_cursor_line_or_selection(self, direction: str) -> None:
-        if not self._doc:
+        if not self._doc or self._is_manual_editing:
             return
         sel_range = self._get_selected_doc_row_range()
         if sel_range is not None:
@@ -967,55 +974,55 @@ class SideBySideDiffViewer(QWidget):
             start_r, end_r = r_idx, r_idx
 
         row_set = set(range(start_r, end_r + 1))
-        if direction == "L2R":
-            new_tgt = self._git_merge.apply_rows_left_to_right(self._doc, row_set)
-            self._commit_merge_result(self._doc.source_sql, new_tgt)
-        elif direction == "R2L":
+        if direction == "R2L":
             new_src = self._git_merge.apply_rows_right_to_left(self._doc, row_set)
-            self._commit_merge_result(new_src, self._doc.target_sql)
-        elif direction == "BOTH":
-            merged = self._git_merge.append_both_rows(self._doc, start_r, end_r, target_side="RIGHT")
-            self._commit_merge_result(self._doc.source_sql, merged)
+            self._commit_source_merge_result(new_src)
+        elif direction in ("BOTH", "BOTH_LF", "BOTH_RF"):
+            effective_order = "RIGHT_FIRST" if direction == "BOTH_RF" else "LEFT_FIRST"
+            merged_src = self._git_merge.append_both_rows(
+                self._doc,
+                start_r,
+                end_r,
+                target_side="LEFT",
+                order=effective_order,  # type: ignore[arg-type]
+            )
+            self._commit_source_merge_result(merged_src)
 
     def _merge_active_block_or_selection(
         self,
         direction: str,
-        target_side: str = "RIGHT",
+        target_side: str = "LEFT",
         order: str = "LEFT_FIRST",
     ) -> None:
-        if not self._doc:
+        if not self._doc or self._is_manual_editing:
             return
 
-        # Jika ada seleksi baris manual, terapkan ke rentang yang dipilih
+        effective_order = "RIGHT_FIRST" if direction == "BOTH_RF" else order
+
+        # Jika ada seleksi baris manual, terapkan ke rentang yang dipilih (hanya ke Source)
         sel_range = self._get_selected_doc_row_range()
         if sel_range is not None:
             start_r, end_r = sel_range
             row_set = set(range(start_r, end_r + 1))
-            if direction == "L2R":
-                new_tgt = self._git_merge.apply_rows_left_to_right(self._doc, row_set)
-                self._commit_merge_result(self._doc.source_sql, new_tgt)
-            elif direction == "R2L":
+            if direction == "R2L":
                 new_src = self._git_merge.apply_rows_right_to_left(self._doc, row_set)
-                self._commit_merge_result(new_src, self._doc.target_sql)
-            elif direction == "BOTH":
-                merged = self._git_merge.append_both_rows(
+                self._commit_source_merge_result(new_src)
+            elif direction in ("BOTH", "BOTH_LF", "BOTH_RF"):
+                merged_src = self._git_merge.append_both_rows(
                     self._doc,
                     start_r,
                     end_r,
-                    target_side=target_side,  # type: ignore[arg-type]
-                    order=order,  # type: ignore[arg-type]
+                    target_side="LEFT",
+                    order=effective_order,  # type: ignore[arg-type]
                 )
-                if target_side == "RIGHT":
-                    self._commit_merge_result(self._doc.source_sql, merged)
-                else:
-                    self._commit_merge_result(merged, self._doc.target_sql)
+                self._commit_source_merge_result(merged_src)
             return
 
         # Jika tidak ada seleksi, terapkan ke seluruh blok/hunk pada posisi kursor
         cur_row = self._current_cursor_doc_row()
         hunk = self._find_hunk_for_doc_row(cur_row)
         if hunk is not None:
-            self._apply_hunk_merge(hunk, direction, target_side=target_side, order=order)
+            self._apply_hunk_merge(hunk, direction, target_side="LEFT", order=effective_order)
 
     def _handle_copy_selected_to_clipboard(self) -> None:
         for editor in (self._last_focused_editor, self.left_editor, self.right_editor):
@@ -1023,35 +1030,71 @@ class SideBySideDiffViewer(QWidget):
                 editor.copy_clean_to_clipboard()
                 return
 
-    def _set_editors_editable(self, editable: bool) -> None:
-        self.left_editor.setReadOnly(not editable)
-        self.right_editor.setReadOnly(not editable)
-        self.btn_recompare.setVisible(editable)
-        self.chk_only_diff.setEnabled(not editable)
-        self.chk_ignore_ws.setEnabled(not editable)
-        self.btn_block_l2r.setEnabled(not editable)
-        self.btn_block_r2l.setEnabled(not editable)
-        self.btn_accept_both.setEnabled(not editable)
-        self.btn_line_l2r.setEnabled(not editable)
-        self.btn_line_r2l.setEnabled(not editable)
-        self.gutter.set_interactive(not editable)
+    def _set_manual_edit_state(self, editing: bool) -> None:
+        self._is_manual_editing = editing
 
-        if editable:
-            self.btn_manual_edit.setStyleSheet("font-weight: bold; background-color: #FEF3C7; color: #111827;")
+        # Hanya panel kiri (Source) yang boleh diedit; panel kanan (Target) selalu Read-Only
+        self.left_editor.setReadOnly(not editing)
+        self.right_editor.setReadOnly(True)
+
+        self.left_editor.set_merge_actions_enabled(not editing)
+        self.right_editor.set_merge_actions_enabled(not editing)
+
+        self.btn_manual_edit.blockSignals(True)
+        self.btn_manual_edit.setChecked(editing)
+        # Saat ditekan, kunci tombol Manual Edit agar user menyelesaikan lewat Apply atau Cancel
+        self.btn_manual_edit.setEnabled(not editing)
+        if editing:
+            self.btn_manual_edit.setText("Editing Source...")
+            self.btn_manual_edit.setStyleSheet(
+                "font-weight: bold; background-color: #FEF3C7; color: #92400E; "
+                "border: 1px solid #F59E0B; padding: 4px 10px; border-radius: 4px;"
+            )
         else:
+            self.btn_manual_edit.setText("Manual Edit Source")
             self.btn_manual_edit.setStyleSheet("")
+        self.btn_manual_edit.blockSignals(False)
 
-    def _toggle_manual_edit_mode(self, checked: bool) -> None:
-        if checked:
-            if self.chk_only_diff.isChecked():
-                self.chk_only_diff.setChecked(False)
-            self._set_editors_editable(True)
-        else:
-            self._apply_manual_edits()
+        self.btn_recompare.setVisible(editing)
+        self.btn_cancel_manual_edit.setVisible(editing)
+
+        self.chk_only_diff.setEnabled(not editing)
+        self.chk_ignore_ws.setEnabled(not editing)
+        self.btn_block_r2l.setEnabled(not editing)
+        self.btn_accept_both.setEnabled(not editing)
+        self.btn_line_r2l.setEnabled(not editing)
+        self.gutter.set_interactive(not editing)
+        self._update_undo_redo_buttons()
+
+    def _enter_manual_edit_mode(self) -> None:
+        if not self._doc:
+            self.btn_manual_edit.setChecked(False)
+            return
+        if self._is_manual_editing:
+            self.left_editor.setFocus()
+            return
+
+        if self.chk_only_diff.isChecked():
+            self.chk_only_diff.setChecked(False)
+
+        self._manual_edit_backup_sql = self._doc.source_sql
+        self._set_manual_edit_state(True)
+        self.left_editor.setFocus()
+
+    def _cancel_manual_edits(self) -> None:
+        if not self._is_manual_editing:
+            return
+
+        if self._doc and self._manual_edit_backup_sql is not None:
+            self._doc.source_sql = self._manual_edit_backup_sql
+        self._manual_edit_backup_sql = None
+
+        self._set_manual_edit_state(False)
+        self._render_document()
 
     def commit_pending_manual_edits(self) -> None:
-        if self.btn_manual_edit.isChecked():
-            self.btn_manual_edit.setChecked(False)
+        if self._is_manual_editing:
+            self._apply_manual_edits()
 
     @staticmethod
     def _extract_full_clean_sql(editor: DiffPlainTextEdit) -> str:
@@ -1064,12 +1107,14 @@ class SideBySideDiffViewer(QWidget):
 
     def _apply_manual_edits(self) -> None:
         if not self._doc:
-            self._set_editors_editable(False)
+            self._manual_edit_backup_sql = None
+            self._set_manual_edit_state(False)
             return
 
         new_source_sql = self._extract_full_clean_sql(self.left_editor)
-        new_target_sql = self._extract_full_clean_sql(self.right_editor)
-        self._commit_merge_result(new_source_sql, new_target_sql)
+        self._manual_edit_backup_sql = None
+        self._set_manual_edit_state(False)
+        self._commit_source_merge_result(new_source_sql)
 
     def _sync_vscroll_from_left(self, value: int) -> None:
         if not self._syncing_scroll:
